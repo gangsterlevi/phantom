@@ -76,23 +76,19 @@ subroutine get_compacted_neighbour_list(xyzh,ivar,ijvar,ncompact,ncompactlocal,n
  integer, intent(in),  optional :: icand_start(:),icand(:),joffset
  real,    intent(in),  optional :: xyzh_extra(:,:)
  integer                    :: icell,nneigh,i,j,k,n,ip,ncompact_private
- integer                    :: icompact_private,icompact,icompactmax,nneigh_trial,ncand
+ integer                    :: icompact_private,icompact,icompactmax,nneigh_trial,ncand,nthreadparts,nthreadedges
  integer, parameter         :: maxcellcache = 10000
  ! cells handed to a thread at a time: one at a time contends for iterations, while
  ! larger chunks load balance poorly. A constant, as some compilers (nvfortran)
  ! mishandle a chunk size held in a variable
  integer, parameter         :: ncellchunk = 16
  integer, save, allocatable :: neighlist(:)
+ integer, save, allocatable :: threadparts(:,:)
+ integer, allocatable       :: largerlist(:),largerparts(:,:)
  real                       :: dx,dy,dz,xi,yi,zi,hi,hi21,hj1,rij2,q2i,q2j
  real, save, allocatable    :: xyzcache(:,:)
- !$omp threadprivate(xyzcache,neighlist)
+ !$omp threadprivate(xyzcache,neighlist,threadparts)
  logical                    :: growable,extra
-
- if (.not. allocated(neighlist)) then
-    !$omp parallel default(none) shared(xyzh)
-    allocate(neighlist(size(xyzh,2)),xyzcache(4,maxcellcache))
-    !$omp end parallel
- endif
 
  ncompact = 0
  ncompactlocal = 0
@@ -100,12 +96,20 @@ subroutine get_compacted_neighbour_list(xyzh,ivar,ijvar,ncompact,ncompactlocal,n
  icompactmax = size(ijvar)
  growable = present(nedges)
  extra = present(icand_start) .and. present(icand) .and. present(xyzh_extra) .and. present(joffset)
- !$omp parallel do default(none) schedule(dynamic,ncellchunk)&
+ !$omp parallel default(none)&
  !$omp shared(ncells,xyzh,inodeparts,inoderange,leaf_is_active)&
  !$omp shared(ivar,ijvar,ncompact,icompact,icompactmax,maxpsph,growable)&
  !$omp shared(extra,icand_start,icand,xyzh_extra,joffset)&
  !$omp private(icell,i,j,k,n,ip,dx,dy,dz,rij2,q2i,q2j)&
- !$omp private(hi,xi,yi,zi,hi21,hj1,ncompact_private,icompact_private,nneigh_trial,nneigh,ncand)
+ !$omp private(hi,xi,yi,zi,hi21,hj1,ncompact_private,icompact_private,nneigh_trial,nneigh,ncand)&
+ !$omp private(nthreadparts,nthreadedges,largerlist,largerparts)
+
+ if (.not. allocated(neighlist)) allocate(neighlist(maxcellcache),xyzcache(4,maxcellcache),threadparts(3,1))
+
+ nthreadparts = 0
+ nthreadedges = 0
+
+ !$omp do schedule(dynamic,ncellchunk)
 
  over_cells: do icell=1,int(ncells)
 
@@ -122,14 +126,24 @@ subroutine get_compacted_neighbour_list(xyzh,ivar,ijvar,ncompact,ncompactlocal,n
     !
     ncand = 0
     if (extra) ncand = icand_start(icell+1) - icand_start(icell)
-    if (nneigh_trial + ncand > size(neighlist)) then
-       deallocate(neighlist)
-       allocate(neighlist(2*(nneigh_trial + ncand)))
+    k = nthreadparts + inoderange(2,icell) - inoderange(1,icell) + 1
+    if (k > size(threadparts,2)) then
+       allocate(largerparts(3,2*k))
+       largerparts(:,1:nthreadparts) = threadparts(:,1:nthreadparts)
+       call move_alloc(largerparts,threadparts)
     endif
 
     over_parts: do ip = inoderange(1,icell),inoderange(2,icell)
        i = abs(inodeparts(ip))  ! the tree stores inactive particles as -i
        if (.not.is_solver_particle(i,xyzh)) cycle over_parts
+
+       ! Reserve enough thread-local space for this particle's candidates,
+       ! retaining the neighbours already found by this thread.
+       if (nthreadedges + nneigh_trial + ncand > size(neighlist)) then
+          allocate(largerlist(2*(nthreadedges + nneigh_trial + ncand)))
+          largerlist(1:nthreadedges) = neighlist(1:nthreadedges)
+          call move_alloc(largerlist,neighlist)
+       endif
 
        xi = xyzh(1,i)
        yi = xyzh(2,i)
@@ -165,7 +179,7 @@ subroutine get_compacted_neighbour_list(xyzh,ivar,ijvar,ncompact,ncompactlocal,n
           !
           is_sph_neighbour: if (q2i < radkern2 .or. q2j < radkern2) then
              nneigh = nneigh + 1
-             neighlist(nneigh) = j
+             neighlist(nthreadedges+nneigh) = j
           endif is_sph_neighbour
 
        enddo loop_over_neigh
@@ -184,34 +198,39 @@ subroutine get_compacted_neighbour_list(xyzh,ivar,ijvar,ncompact,ncompactlocal,n
              q2j = rij2/xyzh_extra(4,n)**2
              if (q2i < radkern2 .or. q2j < radkern2) then
                 nneigh = nneigh + 1
-                neighlist(nneigh) = joffset + n
+                neighlist(nthreadedges+nneigh) = joffset + n
              endif
           enddo
        endif
 
-       !$omp critical(listcompact)
-       ncompact = ncompact + 1
-       ncompact_private = ncompact
-       icompact_private = icompact
-       icompact = icompact + nneigh
-       !$omp end critical (listcompact)
-       ivar(1,ncompact_private) = nneigh
-       ivar(2,ncompact_private) = icompact_private
-       ivar(3,ncompact_private) = i
-       if (icompact_private+nneigh > icompactmax) then
-          ! out of space: keep counting so the caller can resize
-          if (growable) cycle over_parts
-          call fatal('neighcompact','not enough memory allocated for neighbour list', &
-                     var='icompactmax',ival=icompactmax)
-       endif
-
-       do k = 1, nneigh
-          j = neighlist(k)
-          ijvar(icompact_private + k) = j
-       enddo
+       nthreadparts = nthreadparts + 1
+       threadparts(:,nthreadparts) = [nneigh,nthreadedges,i]
+       nthreadedges = nthreadedges + nneigh
     enddo over_parts
+
  enddo over_cells
- !$omp end parallel do
+ !$omp enddo nowait
+
+ ! Reserve one contiguous block per thread, avoiding a contended lock for
+ ! every particle. Neighbour tests and the order within each row are unchanged.
+ !$omp critical(listcompact)
+ ncompact_private = ncompact
+ icompact_private = icompact
+ ncompact = ncompact + nthreadparts
+ icompact = icompact + nthreadedges
+ !$omp end critical (listcompact)
+ do k = 1,nthreadparts
+    ivar(1,ncompact_private+k) = threadparts(1,k)
+    ivar(2,ncompact_private+k) = icompact_private + threadparts(2,k)
+    ivar(3,ncompact_private+k) = threadparts(3,k)
+ enddo
+ if (icompact_private+nthreadedges <= icompactmax) then
+    ijvar(icompact_private+1:icompact_private+nthreadedges) = neighlist(1:nthreadedges)
+ elseif (.not.growable) then
+    call fatal('neighcompact','not enough memory allocated for neighbour list', &
+               var='icompactmax',ival=icompactmax)
+ endif
+ !$omp end parallel
 
  ncompactlocal = ncompact
  if (growable) nedges = icompact

@@ -15,7 +15,8 @@ module testneigh
 ! :Runtime parameters: None
 !
 ! :Dependencies: boundary, deriv, dim, io, kdtree, kernel, mpidomain,
-!   mpiutils, neighkdtree, part, random, testutils, timing, unifdis
+!   mpiutils, neighcompact, neighkdtree, part, random, testutils, timing,
+!   unifdis
 !
  implicit none
  public :: test_neigh
@@ -447,9 +448,136 @@ subroutine test_neigh(ntests,npass)
  if (allocated(xyzcache)) deallocate(xyzcache)
  deallocate(listneigh)
 
+ call test_compacted_neighbours(ntests,npass)
+
  if (id==master) write(*,"(/,a,/)") '<-- NEIGHBOUR TEST COMPLETE'
 
 end subroutine test_neigh
+
+!-----------------------------------------------------------------------
+!+
+!  Check CSR rows against all pairs, including unequal smoothing lengths,
+!  inactive and boundary particles, periodic images and remote candidates.
+!  An undersized output must still report the complete storage requirement.
+!+
+!-----------------------------------------------------------------------
+subroutine test_compacted_neighbours(ntests,npass)
+!$ use omp_lib, only:omp_get_max_threads,omp_set_num_threads
+ use testutils,   only:checkval,checkvalbuf,checkvalbuf_end,update_test_scores
+ use dim,         only:periodic,maxphase,maxp
+ use part,        only:init_part,npart,npartoftype,massoftype,xyzh,vxyzu,iphase,isetphase,igas,iboundary
+ use boundary,    only:xmin,xmax,ymin,ymax,zmin,zmax,mod_boundary
+ use neighkdtree, only:build_tree,ncells
+ use neighcompact, only:get_compacted_neighbour_list
+ use kernel,     only:radkern2
+ integer, intent(inout) :: ntests,npass
+ integer, parameter :: np = 240,nextra = 3
+ integer :: i,j,k,n,icell,ncompact,nlocal,nedges,needed,itest,nerr(5),ncheck(2),maxerr(2)
+ integer :: ivar(3,np),visits(np),seen(np+nextra)
+ integer, allocatable :: ijvar(:),icand(:),icand_start(:)
+ real :: extra(4,nextra),dr(3),rij2,hj,extent(3)
+ logical :: solve(np),within
+ logical, allocatable :: expected(:,:)
+!$ integer :: nthreads
+
+ call init_part()
+ npart = np
+ npartoftype = 0
+ npartoftype(igas) = np
+ massoftype(igas) = 1./np
+ vxyzu(:,1:np) = 0.
+ extent = [xmax-xmin,ymax-ymin,zmax-zmin]
+ solve = .true.
+ do i = 1,np
+    xyzh(1,i) = xmin + (mod(i-1,6)+0.5)*extent(1)/6.
+    xyzh(2,i) = ymin + (mod((i-1)/6,5)+0.5)*extent(2)/5.
+    xyzh(3,i) = zmin + ((i-1)/30+0.5)*extent(3)/8.
+    xyzh(4,i) = minval(extent)*(0.04+0.01*mod(i,5))
+    if (maxphase==maxp) iphase(i) = isetphase(igas,iactive=.true.)
+ enddo
+ xyzh(4,1) = 0.24*minval(extent)  ! neighbours outside their own support
+ xyzh(1,2) = xmin + 0.01*extent(1)
+ xyzh(1,3) = xmax - 0.01*extent(1)
+ xyzh(2:3,3) = xyzh(2:3,2)
+ xyzh(4,np) = -xyzh(4,np)
+ solve(np) = .false.
+ if (maxphase==maxp) then
+    iphase(4) = isetphase(igas,iactive=.false.)
+    solve(4) = .false.
+    iphase(5) = isetphase(iboundary,iactive=.false.)
+    npartoftype(igas) = np - 1
+    npartoftype(iboundary) = 1
+ endif
+ extra = xyzh(:,1:nextra)
+ extra(1,:) = extra(1,:) + 0.015*extent(1)
+ call build_tree(npart,npart,xyzh,vxyzu)
+ allocate(icand_start(int(ncells)+1),icand(nextra*int(ncells)))
+ do icell = 1,int(ncells)
+    icand_start(icell) = (icell-1)*nextra + 1
+    icand(icand_start(icell):icand_start(icell)+nextra-1) = [(j,j=1,nextra)]
+ enddo
+ icand_start(int(ncells)+1) = size(icand)+1
+
+ allocate(expected(np+nextra,np))
+ expected = .false.
+ do i = 1,np
+    if (.not.solve(i)) cycle
+    do j = 1,np+nextra
+       if (j==i) cycle
+       if (j <= np) then
+          if (xyzh(4,j) <= 0.) cycle
+          dr = xyzh(1:3,i) - xyzh(1:3,j)
+          hj = xyzh(4,j)
+       else
+          dr = xyzh(1:3,i) - extra(1:3,j-np)
+          hj = extra(4,j-np)
+       endif
+       if (periodic) call mod_boundary(dr(1),dr(2),dr(3))
+       rij2 = dot_product(dr,dr)
+       within = rij2 < radkern2*max(xyzh(4,i),hj)**2
+       expected(j,i) = within
+    enddo
+ enddo
+ needed = count(expected)
+ allocate(ijvar(1))
+ !$ nthreads = omp_get_max_threads()
+ do itest = 1,2
+    ! Start with one worker, then grow the team: each new worker must
+    ! initialise its own thread-private scratch arrays.
+    !$ if (itest==1) call omp_set_num_threads(1)
+    !$ if (itest==2) call omp_set_num_threads(nthreads)
+    call get_compacted_neighbour_list(xyzh,ivar,ijvar,ncompact,nlocal,nedges,&
+                                      icand_start,icand,extra,np)
+    nerr = 0
+    ncheck = 0
+    maxerr = 0
+    call checkval(ncompact,count(solve),0,nerr(1),'CSR contains every solver particle')
+    call checkval(nedges,needed,0,nerr(2),'CSR storage requirement includes every pair')
+    visits = 0
+    do n = 1,ncompact
+       i = ivar(3,n)
+       visits(i) = visits(i) + 1
+       call checkvalbuf(ivar(1,n),count(expected(:,i)),0,'CSR row count matches direct search',&
+                        nerr(3),ncheck(1),maxerr(1))
+       if (itest==1) cycle
+       seen = 0
+       do k = 1,ivar(1,n)
+          j = ijvar(ivar(2,n)+k)
+          seen(j) = seen(j) + 1
+       enddo
+       call checkvalbuf(count(seen /= merge(1,0,expected(:,i))),0,0,'CSR neighbours match direct search',&
+                        nerr(4),ncheck(2),maxerr(2))
+    enddo
+    call checkvalbuf_end('CSR row count matches direct search',ncheck(1),nerr(3),maxerr(1),0)
+    if (itest==2) call checkvalbuf_end('CSR neighbours match direct search',ncheck(2),nerr(4),maxerr(2),0)
+    call checkval(count(visits /= merge(1,0,solve)),0,0,nerr(5),'CSR rows are unique and complete')
+    call update_test_scores(ntests,nerr,npass)
+    deallocate(ijvar)
+    allocate(ijvar(needed))
+ enddo
+ deallocate(ijvar,icand_start,icand,expected)
+
+end subroutine test_compacted_neighbours
 
 !-----------------------------------------------------------------------
 !+
