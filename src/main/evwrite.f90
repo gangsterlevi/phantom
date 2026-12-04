@@ -39,13 +39,16 @@ module evwrite
 !
 ! :Dependencies: boundary, boundary_dyn, dim, dynamic_dtmax, energies, eos,
 !   externalforces, fileutils, gravwaveutils, io, mpiutils, nicil, options,
-!   part, ptmass, units, viscosity
+!   part, particle_escape, ptmass, units, viscosity
 !
  use io,             only:fatal,iverbose
  use options,        only:iexternalforce
  use dynamic_dtmax,  only:dtmax_dratio
  use externalforces, only:iext_binary,was_accreted
  use energies,       only:inumev,iquantities,ev_data
+ use particle_escape,only:escape_enabled,n_escaped
+ use energies,       only:iev_nescape,iev_mescape,iev_eescape,iev_escadjust,&
+                          iev_eaccounted,iev_maccounted,iev_paccounted,iev_laccounted
  use energies,       only:ndead,npartall
  use energies,       only:gas_only,track_mass
  use energies,       only:iev_sum,iev_max,iev_min,iev_ave
@@ -191,6 +194,17 @@ subroutine init_evfile(iunit,evfile,open_file)
        call fill_ev_tag(ev_fmt,iev_maccsink(1),'Macc sink 1', '0',i,j)
        call fill_ev_tag(ev_fmt,iev_maccsink(2),'Macc sink 2', '0',i,j)
     endif
+ endif
+ iev_nescape = 0
+ if (escape_enabled .or. n_escaped > 0) then
+    call fill_ev_tag(ev_fmt,iev_nescape,  'n_escaped',     '0',i,j)
+    call fill_ev_tag(ev_fmt,iev_mescape,  'm_escaped',     '0',i,j)
+    call fill_ev_tag(ev_fmt,iev_eescape,  'e_escaped',     '0',i,j)
+    call fill_ev_tag(ev_fmt,iev_escadjust,'e_esc_adj',     '0',i,j)
+    call fill_ev_tag(ev_fmt,iev_eaccounted,'etot_acct',    '0',i,j)
+    call fill_ev_tag(ev_fmt,iev_maccounted,'mass_acct',    '0',i,j)
+    call fill_ev_tag(ev_fmt,iev_paccounted,'mom_acct',     '0',i,j)
+    call fill_ev_tag(ev_fmt,iev_laccounted,'ang_acct',     '0',i,j)
  endif
  if (was_accreted(iexternalforce,-1.0)) then
     call fill_ev_tag(ev_fmt,iev_macc,     'accretedmas', 's',i,j)

@@ -282,7 +282,7 @@ end subroutine derivs
 !  and store them in the global shared arrays
 !+
 !--------------------------------------
-subroutine get_derivs_global(tused,dt_new,dt,icall)
+subroutine get_derivs_global(tused,dt_new,dt,icall,time_in)
  use part,         only:npart,xyzh,vxyzu,fxyzu,fext,divcurlv,divcurlB,&
                         Bevol,dBevol,rad,drad,radprop,dustprop,ddustprop,filfac,&
                         dustfrac,ddustevol,eos_vars,pxyzu,dens,metrics,dustevol,gr,&
@@ -292,6 +292,7 @@ subroutine get_derivs_global(tused,dt_new,dt,icall)
  use dim,          only:do_radiation
  use cons2prim,    only:prim2consall
  use metric_tools, only:init_metric
+ real,         intent(in),  optional :: time_in
  real(kind=4), intent(out), optional :: tused
  real,         intent(out), optional :: dt_new
  real,         intent(in),  optional :: dt  ! optional argument needed to test implicit radiation routine
@@ -301,6 +302,7 @@ subroutine get_derivs_global(tused,dt_new,dt,icall)
  integer :: icalli
 
  time = 0.
+ if (present(time_in)) time = time_in
  dti = 0.
  icalli = 1
  if (present(dt)) dti = dt

@@ -15,10 +15,10 @@ module evolve_utils
 ! :Runtime parameters: None
 !
 ! :Dependencies: analysis, checkconserved, dim, dynamic_dtmax, energies,
-!   evwrite, externalforces, fileutils, forcing, injection, io, io_control,
-!   io_summary, mf_write, mpiutils, options, part, ptmass, readwrite_dumps,
-!   readwrite_infile, subgroup, substepping, timestep, timestep_ind,
-!   timing, utils_apr
+!   eos, eos_gasradrec, evwrite, externalforces, fileutils, forcing,
+!   injection, io, io_control, io_summary, mf_write, mpiderivs, mpiutils,
+!   neighkdtree, options, part, ptmass, readwrite_dumps, readwrite_infile,
+!   subgroup, substepping, timestep, timestep_ind, timing, utils_apr
 !
  implicit none
  public :: update_time_and_dt
@@ -173,9 +173,10 @@ end subroutine ptmass_create_and_update_forces
 !+
 !----------------------------------------------------------------
 subroutine write_ev_files(ntot,time,dt,nskip,nskipped,nskipped_sink,at_dump_time)
+ use energies, only:etot_accounted,mtot_accounted,ptot_accounted,ltot_accounted
  use io,             only:iverbose
  use checkconserved, only:check_conservation_errors
- use energies,       only:totmom,angtot,etot,mdust,mtot,hdivBonB_ave,hdivBonB_max,np_e_eq_0,np_cs_eq_0
+ use energies,       only:mdust,hdivBonB_ave,hdivBonB_max,np_e_eq_0,np_cs_eq_0
  use evwrite,        only:write_evfile
  use externalforces, only:iext_spiral
  use options,        only:write_files,iexternalforce
@@ -214,7 +215,7 @@ subroutine write_ev_files(ntot,time,dt,nskip,nskipped,nskipped_sink,at_dump_time
     nskipped = 0
     call get_timings(t1,tcpu1)
     call write_evfile(time,dt) ! the write_files option is checked inside the routine
-    call check_conservation_errors(totmom,angtot,etot,mdust,mtot,hdivBonB_ave,&
+    call check_conservation_errors(ptot_accounted,ltot_accounted,etot_accounted,mdust,mtot_accounted,hdivBonB_ave,&
                                    hdivBonB_max,np_e_eq_0,np_cs_eq_0)
 
     !--write with the same ev file frequency also mass flux and binary position

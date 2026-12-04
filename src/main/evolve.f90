@@ -18,9 +18,9 @@ module evolve
 !
 ! :Dependencies: HIIRegion, apr, boundary_dyn, centreofmass,
 !   checkconserved, dim, divb_projection, dynamic_dtmax, easter_egg,
-!   energies, evolve_utils, forcing, growth_coala, inject, io, io_control,
-!   io_summary, mpiutils, part, partinject, ptmass, radiation_utils,
-!   step_lf_global, timestep, timestep_ind, timing
+!   energies, escape_dynamics, evolve_utils, forcing, growth_coala, inject,
+!   io, io_control, io_summary, mpiutils, part, partinject, ptmass,
+!   radiation_utils, step_lf_global, timestep, timestep_ind, timing
 !
  use dim, only:ind_timesteps
  implicit none
@@ -262,6 +262,7 @@ end subroutine evol_prestep
 !+
 !----------------------------------------------------------------
 subroutine evol_poststep(infile,logfile,evfile,dumpfile,time,t1,tcpu1,dt,dtmax,nactive,abortrun)
+ use escape_dynamics, only:retire_escaping_particles
  use dim,             only:driving,mhd
  use io,              only:id,master,iprint
  use boundary_dyn,    only:dynamic_bdy,update_boundaries
@@ -284,9 +285,10 @@ subroutine evol_poststep(infile,logfile,evfile,dumpfile,time,t1,tcpu1,dt,dtmax,n
  real,             intent(inout) :: dt,dtmax
  integer,          intent(inout) :: nactive
  logical,          intent(out)   :: abortrun
- real(kind=4) :: t2,tcpu2,twallperdump
+ real(kind=4) :: t2,tcpu2,twallperdump,tescape,tcpu_escape
  logical      :: at_dump_time,iexist
- integer      :: ierr_divb
+ integer      :: ierr_divb,nremoved
+ real         :: dt_after_escape
 
  abortrun =.false.
 
@@ -317,6 +319,17 @@ subroutine evol_poststep(infile,logfile,evfile,dumpfile,time,t1,tcpu1,dt,dtmax,n
  !--Calculate total energy etc and write to ev file. Do this before writing dumps
  !   so that values calculated in energies are correctly included in the dumpfiles
  !
+ call get_timings(tescape,tcpu_escape)
+ call retire_escaping_particles(time,dt_after_escape,nremoved)
+ call get_timings(t2,tcpu2)
+ call increment_timer(itimer_step,t2-tescape,tcpu2-tcpu_escape)
+ call increment_timer(itimer_lastdump,t2-tescape,tcpu2-tcpu_escape)
+ if (nremoved > 0) then
+    nactive = npart
+    ntot = int(npart,kind=8)
+    nalivetot = int(count(xyzh(4,1:npart) > 0.),kind=8)
+    dt = min(dt,dt_after_escape)
+ endif
  call write_ev_files(ntot,time,dt,nskip,nskipped,nskipped_sink,at_dump_time)
  !
  !--write to data file if time is right

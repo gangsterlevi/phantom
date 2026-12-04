@@ -20,8 +20,8 @@ module options
 !   - track_lum : *write du/dt to dump files (for a "lightcurve")*
 !
 ! :Dependencies: damping, dim, eos, infile_utils, io_control, kernel,
-!   mcfost_utils, part, radiation_utils, shock_capturing, timestep, units,
-!   viscosity
+!   mcfost_utils, part, particle_escape, radiation_utils, shock_capturing,
+!   timestep, units, viscosity
 !
  use eos,             only:ieos,icooling,iopacity_type,use_var_comp ! so this is available via options module
  use damping,         only:idamp ! so this is available via options module
@@ -78,6 +78,7 @@ subroutine set_default_options
  use eos,             only:set_defaults_eos
  use units,           only:set_units
  use mcfost_utils,    only:set_defaults_mcfost
+ use particle_escape, only:set_defaults_escape
  use radiation_utils, only:set_defaults_radiation
  use shock_capturing, only:set_defaults_shock_capturing
  use io_control,      only:set_defaults_iocontrol
@@ -121,6 +122,7 @@ subroutine set_default_options
  use_dustfrac = .false.
 
  ! radiation
+ call set_defaults_escape
  call set_defaults_radiation
 
  ! pressure on sinks

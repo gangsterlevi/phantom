@@ -308,3 +308,69 @@ ien_type
                ien_type =           0    ! energy variable (0=auto,1=entropy,2=entropy_s)
 
 General Relativity only. Selects the evolved energy variable: the entropy K = P/rho^gamma (1) or the specific entropy s (2). The default (0) chooses automatically from the equation of state: K for an ideal gas, and s for equations of state that are not a simple ideal gas (ieos=10, MESA; ieos=12, gas+radiation).
+EOS 20 with radiation
+---------------------
+
+In a ``RADIATION=yes`` build, selecting ``ieos=20`` defaults to implicit
+integration, gas--radiation exchange, flux limiting, MESA opacity
+(``iopacity_type=1``) and the gas-plus-recombination temperature conversion
+(``cv_type=20``). Explicit values in the input file take precedence. This does
+not change the implicit grey flux-limited diffusion equations or their
+tolerance. Existing explicit settings are preserved when rewriting the file.
+
+Archiving escaped gas
+---------------------
+
+``escape_particles=T`` retires gas that satisfies **all** enabled cuts at the
+end of a full timestep. Its state is frozen in the same dump as the live gas
+and sinks, rather than discarded. The default is ``F``. For example::
+
+   escape_particles = T
+   escape_rmin = 30000.       ! minimum radius in Rsun; 0 disables
+   escape_rho_max = 1.e-15    ! maximum density in g/cm^3; 0 disables
+   escape_h_over_r = 0.45     ! minimum h/r; 0 disables
+   escape_unbound = T
+   escape_e_margin = 0.05
+   escape_outward = T
+   escape_center = 1
+   escape_check_dt = 0.       ! code time; 0 checks every full step
+   escape_tstart = 0.         ! code time
+   escape_tstop = -1.         ! negative means no stopping time
+
+The distance and radial velocity use ``escape_center``: 0 is the simulation
+origin, 1 the live sinks' centre of mass, and 2 the live gas-plus-sinks centre
+of mass. Centre 1 requires a live sink. The outward cut requires strictly
+positive radial velocity relative to that centre's velocity.
+
+The unbound cut requires
+``0.5*|v-v_COM|^2 + Phi > escape_e_margin*abs(Phi)``, with the live system COM
+velocity and the native gas and softened sink gravitational potentials.
+Internal, recombination and radiation energy are excluded from this escape
+criterion. Set ``escape_unbound=F`` or ``escape_outward=F`` to disable the
+corresponding requirement. A zero margin selects positive mechanical energy.
+The radius, density and h/r boundaries are inclusive. A check selecting every
+live gas particle is rejected.
+
+This currently supports nonperiodic Newtonian, single-process OpenMP runs
+with global timesteps and a single equal-mass gas type, without APR, MHD,
+dust, the sink tree, external forces or radius deletion (``rkill``). Unsupported
+enabled configurations are rejected. The physical removal of material also
+removes its subsequent gravity, pressure and radiation coupling; choose cuts
+where these interactions are negligible and check sensitivity to the cuts.
+No smoothing-length cap or radiation closure is introduced.
+
+The ``.ev`` file retains the live energy and adds ``n_escaped``,
+``m_escaped``, ``e_escaped``, ``etot_acct``, ``mass_acct``,
+``mom_acct`` and ``ang_acct``. Accounted quantities add cumulative
+material exports to the live system; momentum and angular momentum are
+added as vectors before taking their magnitudes. The exported internal energy
+already includes latent recombination. Radiation carried by the retired gas
+is counted separately in radiation builds. Gas--gas pair energy is counted
+once, including the retained half of interactions with removed gas.
+
+``e_esc_adj`` separately measures the energy difference caused by
+rebuilding h, density and the gravity tree after retirement. It is **excluded**
+from ``etot_acct`` and conservation checks, so it cannot conceal a
+numerical energy jump. These ledgers do not reconstruct photons lost from
+live particles or repair intrinsic energy error in the radiation integrator.
+See :doc:`dumpfile` for the archived particle fields and restart requirements.

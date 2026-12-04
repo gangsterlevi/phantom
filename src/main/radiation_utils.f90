@@ -15,7 +15,7 @@ module radiation_utils
 ! :Runtime parameters:
 !   - X                  : *hydrogen mass fraction for MESA opacity table*
 !   - Z                  : *metallicity for MESA opacity table*
-!   - cv_type            : *how to get cv and mean mol weight (0=constant,1=mesa)*
+!   - cv_type            : *temperature conversion (0=constant,1=MESA,20=gas+rec)*
 !   - flux_limiter       : *limit radiation flux*
 !   - implicit_radiation : *use implicit integration (Whitehouse, Bate & Monaghan 2005)*
 !   - iopacity_type      : *opacity method (0=inf,1=mesa,2=constant,-1=preserve)*
@@ -53,6 +53,7 @@ module radiation_utils
  ! radiation
  logical, public :: exchange_radiation_energy,limit_radiation_flux,implicit_radiation
  logical, public :: implicit_radiation_store_drad
+ logical, private :: radiation_options_read = .false.
 
  public :: set_defaults_radiation
  public :: write_options_radiation
@@ -71,6 +72,10 @@ subroutine set_defaults_radiation()
  use dim, only:do_radiation
  use eos, only:iopacity_type
 
+ radiation_options_read = .false.
+ cv_type = 0
+ tol_rad = 1.e-6
+ itsmax_rad = 250
  ! radiation
  if (do_radiation) then
     exchange_radiation_energy = .true.
@@ -87,6 +92,22 @@ subroutine set_defaults_radiation()
 
 end subroutine set_defaults_radiation
 
+! EOS 20 stores gas plus recombination energy separately from radiation.
+! Apply these defaults before reading explicit runtime overrides, or when a
+! setup selects EOS 20 and writes its first input file.
+subroutine set_eos_radiation_defaults()
+ use dim, only:do_radiation
+ use eos, only:ieos,iopacity_type
+
+ if (do_radiation .and. ieos == 20) then
+    cv_type = 20
+    implicit_radiation = .true.
+    exchange_radiation_energy = .true.
+    limit_radiation_flux = .true.
+    iopacity_type = 1
+ endif
+end subroutine set_eos_radiation_defaults
+
 !---------------------------------------------------------
 !+
 !  write options to input file
@@ -97,6 +118,7 @@ subroutine write_options_radiation(iunit)
  use eos,          only:X_in,Z_in,iopacity_type,ieos
  integer, intent(in) :: iunit
 
+ if (.not.radiation_options_read) call set_eos_radiation_defaults()
  write(iunit,"(/,a)") '# options for radiation'
  call write_inopt(implicit_radiation,'implicit_radiation','use implicit integration (Whitehouse, Bate & Monaghan 2005)',iunit)
  call write_inopt(exchange_radiation_energy,'gas-rad_exchange','exchange energy between gas and radiation',iunit)
@@ -127,7 +149,8 @@ subroutine read_options_radiation(db,nerr)
  type(inopts), intent(inout) :: db(:)
  integer,      intent(inout) :: nerr
 
- call read_inopt(implicit_radiation,'implicit_radiation',db,errcount=nerr)
+ call set_eos_radiation_defaults()
+ call read_inopt(implicit_radiation,'implicit_radiation',db,errcount=nerr,default=implicit_radiation)
  call read_inopt(exchange_radiation_energy,'gas-rad_exchange',db,errcount=nerr,default=exchange_radiation_energy)
  call read_inopt(limit_radiation_flux,'flux_limiter',db,errcount=nerr,default=limit_radiation_flux)
  call read_inopt(iopacity_type,'iopacity_type',db,errcount=nerr,min=-1,max=2,default=iopacity_type)
@@ -137,6 +160,8 @@ subroutine read_options_radiation(db,nerr)
     call read_inopt(tol_rad,'tol_rad',db,errcount=nerr,min=epsilon(tol_rad),default=tol_rad)
     call read_inopt(itsmax_rad,'itsmax_rad',db,errcount=nerr,min=1,default=itsmax_rad)
  endif
+
+ radiation_options_read = .true.
 
 end subroutine read_options_radiation
 

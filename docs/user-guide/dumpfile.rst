@@ -348,3 +348,45 @@ since we wrote 1 integer array, 1 integer*1, 0 integer*2, 1 integer*4,
 0 integer*8, 3 real arrays, 1 real*4 array and 1 real*8 array.
 
 ...and that's the data format. But just use the routines :)
+
+Escaped-particle records
+------------------------
+
+When escaped gas archiving is enabled (see :doc:`infile`), block 1 remains
+live SPH data, block 2 remains sink data, and the previously unused block 3
+contains the cumulative escaped-gas catalogue. Header ``nescaped`` is separate
+from ``nparttot`` and ``npartoftype``, which count the live arrays. The archive
+has schema ``escape_version=1``. No archive block is written if it is empty.
+
+Each record retains ``iorig``, escape time, position, velocity, h, density,
+mass, viscosity alpha, every stored EOS variable (including temperature,
+composition and pressure), radiation energy/properties, and velocity
+divergence/curl. Selection diagnostics include radius, radial velocity, h/r,
+mechanical energy, the system COM velocity, enabled-criterion bits,
+``escape_ieos``, ``escape_irecomb`` and ``escape_radmode`` (1 means a separate
+radiation field). All real fields use simulation code units unless the field
+is intrinsically dimensionless, such as composition or temperature in kelvin.
+These are **historical values at escape**, not current thermodynamic states.
+There is no subsequent motion, cooling, radiation transport or gravitational
+interaction for these records.
+
+The signed energy fields ``e_esc_kin``, ``e_esc_int``, ``e_esc_rad``,
+``e_esc_gasgrav`` and ``e_esc_sinkgrav`` form the physical export ledger.
+``e_esc_adjust`` records the separate numerical rebuild difference. Positions,
+velocities and exported energy/momentum use the fixed simulation frame.
+The archive is retained in full and small dumps; small dumps still lack the
+live gas information needed for energy analysis.
+
+Restart with a full dump and the updated Phantom executable. The reader
+validates archive counts, required fields and IDs; newly injected particles
+cannot reuse archived IDs. Turning off further retirement preserves existing
+records and their ledgers. Older executables and third-party readers may skip
+block 3, so they cannot be used to restart while preserving this archive.
+
+The regression test can be run after building ``libphantom``::
+
+   python3 scripts/test_particle_escape.py --build build
+
+It checks the configurable cuts, EOS 20 defaults and explicit overrides,
+full/small archive round trips, persistent IDs, and legacy dumps without an
+archive. Generated test files stay in a temporary directory.

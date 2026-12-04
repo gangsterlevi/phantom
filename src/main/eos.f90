@@ -42,7 +42,7 @@ module eos
 !   - X                  : *H mass fraction (ignored if variable composition)*
 !   - Z                  : *metallicity (ignored if variable composition)*
 !   - ien_type           : *energy variable (0=auto,1=entropy,2=entropy_s)*
-!   - ieos               : *eqn of state (1=isoth;2=adiab;3=locally iso;8=barotropic)*
+!   - ieos               : *eqn of state (including 20=gas+rad+rec)*
 !   - ipdv_heating       : *heating from PdV work (0=off, 1=on)*
 !   - iresistive_heating : *resistive heating (0=off, 1=on)*
 !   - ishock_heating     : *shock heating (0=off, 1=on)*
@@ -1916,7 +1916,8 @@ subroutine write_options_eos(iunit)
  integer, intent(in) :: iunit
 
  write(iunit,"(/,a)") '# options controlling equation of state'
- call write_inopt(ieos,'ieos','eqn of state (1=isoth;2=adiab;3=locally iso;8=barotropic)',iunit)
+ call write_inopt(ieos,'ieos','eqn of state (1=isoth;2=adiab;3=locally iso;8=barotropic;'//&
+                  '10=MESA;12=gas+rad;20=gas+rad+rec)',iunit)
 
  if (.not. (use_krome .or. eos_outputs_mu(ieos) .or. use_var_comp)) then
     call write_inopt(gmw,'mu','mean molecular weight',iunit)

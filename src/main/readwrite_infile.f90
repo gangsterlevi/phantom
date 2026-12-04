@@ -23,8 +23,8 @@ module readwrite_infile
 !   dust_formation, eos, externalforces, fileutils, forcing, gravwaveutils,
 !   growth, growth_coala, infile_utils, injection, io, io_control,
 !   mcfost_utils, metric, mpiutils, neighkdtree, nicil_sup, options, part,
-!   porosity, ptmass, ptmass_radiation, radiation_utils, shock_capturing,
-!   timestep, utils_apr, viscosity
+!   particle_escape, porosity, ptmass, ptmass_radiation, radiation_utils,
+!   shock_capturing, timestep, utils_apr, viscosity
 !
  use options,   only:iexternalforce
  use part,      only:hfact,tolh
@@ -51,6 +51,7 @@ subroutine write_infile(infile,logfile,evfile,dumpfile,iwritein,iprint)
  use growth,           only:write_options_growth
  use growth_coala,     only:write_options_growth_coala
  use porosity,         only:write_options_porosity
+ use particle_escape,  only:write_options_escape
  use injection,        only:write_options_injection
  use utils_apr,        only:write_options_apr
  use dust_formation,   only:write_options_dust_formation
@@ -135,6 +136,7 @@ subroutine write_infile(infile,logfile,evfile,dumpfile,iwritein,iprint)
 
  ! injection and related options
  call write_options_injection(iwritein)
+ call write_options_escape(iwritein)
  if (nucleation) call write_options_dust_formation(iwritein)
  if (sink_radiation) call write_options_ptmass_radiation(iwritein)
 
@@ -294,6 +296,7 @@ subroutine read_options_from_db(db,nerr,logfile,dumpfile,evfile)
  use growth_coala,     only:read_options_growth_coala
  use porosity,         only:read_options_porosity
  use metric,           only:read_options_metric
+ use particle_escape,  only:read_options_escape
  use injection,        only:read_options_injection
  use utils_apr,        only:read_options_apr
  use dust_formation,   only:read_options_dust_formation
@@ -353,6 +356,7 @@ subroutine read_options_from_db(db,nerr,logfile,dumpfile,evfile)
 
  ! injection and related options
  call read_options_injection(db,nerr)
+ call read_options_escape(db,nerr)
  if (nucleation) call read_options_dust_formation(db,nerr)
  if (sink_radiation) call read_options_ptmass_radiation(db,nerr)
 

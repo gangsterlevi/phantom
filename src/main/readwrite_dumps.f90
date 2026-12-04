@@ -16,7 +16,7 @@ module readwrite_dumps
 !
 ! :Dependencies: boundary, boundary_dyn, dim, dump_utils, dynamic_dtmax,
 !   eos, eos_stamatellos, io, memory, metric_tools, mpiutils, options,
-!   part, readwrite_dumps_common, sphNGutils, timestep
+!   part, particle_escape, readwrite_dumps_common, sphNGutils, timestep
 !
  use dump_utils, only:lenid,ndatatypes,i_int,i_int1,i_int2,i_int4,i_int8,&
                        i_real,i_real4,i_real8,int1,int2,int1o,int2o,dump_h,lentag
@@ -43,6 +43,7 @@ contains
 !+
 !-------------------------------------------------------------------
 subroutine write_fulldump(t,dumpfile,ntotal,iorder,sphNG)
+ use particle_escape, only:n_escaped,write_escape_header,write_escape_arrays
  use dim,   only:maxp,maxvxyzu,maxalpha,ndivcurlv,ndivcurlB,maxgrav,gravity,use_dust,&
                    track_lum,use_dustgrowth,store_dust_temperature,gr,do_nucleation,&
                    ind_timesteps,mhd_nonideal,use_krome,h2chemistry,update_muGamma,mpi,use_apr,&
@@ -128,6 +129,7 @@ subroutine write_fulldump(t,dumpfile,ntotal,iorder,sphNG)
  !  block 3 is blank (rt in sphNG), block 4 is for mhd.
  !
  narraylengths = 2
+ if (n_escaped > 0) narraylengths = 3
  if (mhd) narraylengths = 4
  !
  !--open dumpfile
@@ -157,6 +159,8 @@ subroutine write_fulldump(t,dumpfile,ntotal,iorder,sphNG)
     call fill_header(sphNGdump,t,nparttot,npartoftypetot,nblocks,nptmass,hdr,ierr)
     if (ierr /= 0) call warning('write_fulldump','error filling header arrays')
 
+    call write_escape_header(hdr,ierr)
+    if (ierr /= 0) call error('write_dump','error writing escaped archive header')
     call write_header(idump,hdr,ierr)
     if (ierr /= 0) call error('write_fulldump','error writing header to dumpfile')
 
@@ -301,6 +305,14 @@ subroutine write_fulldump(t,dumpfile,ntotal,iorder,sphNG)
        endif
     enddo
 
+    if (n_escaped > 0) then
+       ilen(3) = int(n_escaped,kind=8)
+       do k=1,ndatatypes
+          call write_escape_arrays(k,ipass,idump,nums,nerr)
+          if (nerr > 0) call error('write_dump','error writing escaped archive arrays')
+       enddo
+    endif
+
     do k=1,ndatatypes
        !
        ! Block 4 arrays (MHD)
@@ -345,6 +357,7 @@ end subroutine write_fulldump
 !+
 !-------------------------------------------------------------------
 subroutine write_smalldump(t,dumpfile)
+ use particle_escape, only:n_escaped,write_escape_header,write_escape_arrays
  use dim,        only:maxp,maxtypes,use_dust,track_lum,use_dustgrowth,&
                         h2chemistry,use_apr
  use options,    only:use_porosity,two_kernel
@@ -377,6 +390,7 @@ subroutine write_smalldump(t,dumpfile)
  nblocks = nprocs
 
  narraylengths = 2
+ if (n_escaped > 0) narraylengths = 3
  if (mhd) narraylengths = 4
 
  masterthread: if (id==master) then
@@ -399,6 +413,8 @@ subroutine write_smalldump(t,dumpfile)
     call fill_header(.false.,t,nparttot,npartoftypetot,nblocks,nptmass,hdr,ierr)
     if (ierr /= 0) call warning('write_smalldump','error filling header arrays')
 
+    call write_escape_header(hdr,ierr)
+    if (ierr /= 0) call error('write_smalldump','error writing escaped archive header')
     call write_header(idump,hdr,ierr,singleprec=.true.)
     if (ierr /= 0) call error('write_smalldump','error writing header to dumpfile')
 
@@ -453,6 +469,13 @@ subroutine write_smalldump(t,dumpfile)
        call write_array(2,xyzmh_ptmass,xyzmh_ptmass_label,nsinkproperties,nptmass,&
                           i_real,ipass,idump,nums,ierr,singleprec=.true.)
     endif
+    if (n_escaped > 0) then
+       ilen(3) = int(n_escaped,kind=8)
+       do k=1,ndatatypes
+          call write_escape_arrays(k,ipass,idump,nums,ierr)
+          if (ierr > 0) call error('write_smalldump','error writing escaped archive arrays')
+       enddo
+    endif
     !
     !--Block 4 (MHD)
     !
@@ -479,6 +502,7 @@ end subroutine write_smalldump
 !+
 !-------------------------------------------------------------------
 subroutine read_dump(dumpfile,tfile,hfactfile,idisk1,iprint,id,nprocs,ierr,headeronly,dustydisc)
+ use particle_escape, only:read_escape_header,validate_escape_archive,n_escaped
  use memory,   only:allocate_memory
  use dim,      only:maxp,maxvxyzu,gravity,mhd,maxp_alloc,inject_parts,mpi,use_apr
  use io,       only:real4,master,iverbose,error,warning ! do not allow calls to fatal in this routine
@@ -573,6 +597,15 @@ subroutine read_dump(dumpfile,tfile,hfactfile,idisk1,iprint,id,nprocs,ierr,heade
     return
  endif
 
+ if (present(headeronly)) then
+    if (.not.headeronly) call read_escape_header(hdr,ierr)
+ else
+    call read_escape_header(hdr,ierr)
+ endif
+ if (ierr /= 0) then
+    call error('read_dump','invalid escaped archive header')
+    return
+ endif
  call free_header(hdr,ierr)
  !
  !--arrays
@@ -618,6 +651,13 @@ subroutine read_dump(dumpfile,tfile,hfactfile,idisk1,iprint,id,nprocs,ierr,heade
     !
     if (present(headeronly)) then
        if (headeronly) return
+    endif
+    if (narraylengths >= 3 .and. n_escaped > 0) then
+       if (int(ilen(3)) /= n_escaped) then
+          call error('read_dump','escaped archive count differs from block header')
+          ierr = 11
+          return
+       endif
     endif
     !
     !--allocate main arrays
@@ -673,6 +713,8 @@ subroutine read_dump(dumpfile,tfile,hfactfile,idisk1,iprint,id,nprocs,ierr,heade
     if (ierr /= 0) call warning('read_dump','error reading arrays from file')
 
  enddo overblocks
+ call validate_escape_archive(ierr)
+ if (ierr /= 0) return
  !
  ! the largest particle ID on any task, so that new IDs are unique across tasks
  !
@@ -746,6 +788,7 @@ end subroutine check_npartoftype
 !+
 !-------------------------------------------------------------------
 subroutine read_smalldump(dumpfile,tfile,hfactfile,idisk1,iprint,id,nprocs,ierr,headeronly,dustydisc)
+ use particle_escape, only:read_escape_header,validate_escape_archive,n_escaped
  use memory,   only:allocate_memory
  use dim,      only:maxvxyzu,mhd,maxphase,maxp
  use io,       only:real4,master,iverbose,error,warning ! do not allow calls to fatal in this routine
@@ -829,6 +872,15 @@ subroutine read_smalldump(dumpfile,tfile,hfactfile,idisk1,iprint,id,nprocs,ierr,
     return
  endif
 
+ if (present(headeronly)) then
+    if (.not.headeronly) call read_escape_header(hdr,ierr)
+ else
+    call read_escape_header(hdr,ierr)
+ endif
+ if (ierr /= 0) then
+    call error('read_smalldump','invalid escaped archive header')
+    return
+ endif
  call free_header(hdr,ierr)
  !
  !--Allocate main arrays (no need for extra space here re: particle injection
@@ -881,6 +933,13 @@ subroutine read_smalldump(dumpfile,tfile,hfactfile,idisk1,iprint,id,nprocs,ierr,
     if (present(headeronly)) then
        if (headeronly) return
     endif
+    if (narraylengths >= 3 .and. n_escaped > 0) then
+       if (int(ilen(3)) /= n_escaped) then
+          call error('read_smalldump','escaped archive count differs from block header')
+          ierr = 11
+          return
+       endif
+    endif
     !
     !--determine whether or not to read this particular block
     !  onto this particular thread, either in whole or in part
@@ -923,6 +982,8 @@ subroutine read_smalldump(dumpfile,tfile,hfactfile,idisk1,iprint,id,nprocs,ierr,
     if (ierr /= 0) call warning('read_dump','error reading arrays from file')
 
  enddo overblocks
+ call validate_escape_archive(ierr,check_live=.false.)
+ if (ierr /= 0) return
 
  !
  ! determine npartoftype
@@ -965,6 +1026,7 @@ end subroutine read_smalldump
 subroutine read_phantom_arrays(i1,i2,noffset,narraylengths,nums,npartread,npartoftype,&
                                  massoftype,nptmass,nsinkproperties,phantomdump,tagged,singleprec,&
                                  tfile,alphafile,idisk1,iprint,ierr)
+ use particle_escape, only:read_escape_array
  use dump_utils, only:read_array,match_tag
  use dim,        only:use_dust,h2chemistry,maxalpha,maxp,gravity,maxgrav,maxvxyzu,do_nucleation, &
                         use_dustgrowth,maxdusttypes,maxphase,gr,store_dust_temperature,&
@@ -1132,6 +1194,8 @@ subroutine read_phantom_arrays(i1,i2,noffset,narraylengths,nums,npartread,nparto
                 call read_array(rad,rad_label,got_rad,ik,i1,i2,noffset,idisk1,tag,match,ierr)
                 call read_array(radprop,radprop_label,got_radprop,ik,i1,i2,noffset,idisk1,tag,match,ierr)
              endif
+          case(3)
+             call read_escape_array(ik,idisk1,tag,match,ierr)
           case(2)
              call read_array(xyzmh_ptmass,xyzmh_ptmass_label,got_sink_data,ik,1,nptmass,0,idisk1,tag,match,ierr)
              call read_array(vxyz_ptmass, vxyz_ptmass_label, got_sink_vels,ik,1,nptmass,0,idisk1,tag,match,ierr)

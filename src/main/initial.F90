@@ -802,7 +802,7 @@ subroutine init_conservation_checks()
  use dim,            only:use_dust
  use io,             only:id,master,iprint,iverbose,warning
  use checkconserved, only:get_conserv,etot_in,angtot_in,totmom_in,mdust_in,mtot_in
- use energies,       only:etot,angtot,totmom,mdust,mtot
+ use energies,       only:etot_accounted,ltot_accounted,ptot_accounted,mdust,mtot_accounted,mtot
  use fileutils,      only:make_tags_unique
  use part,           only:ndusttypes
  real :: tolu,toll
@@ -813,11 +813,11 @@ subroutine init_conservation_checks()
  !  get_conserve=0.5: update centre of mass only; get_conserve=1: update all; get_conserve=-1: update none
  !
  if (get_conserv > 0.0) then
-    etot_in   = etot
-    angtot_in = angtot
-    totmom_in = totmom
+    etot_in   = etot_accounted
+    angtot_in = ltot_accounted
+    totmom_in = ptot_accounted
     mdust_in  = mdust
-    mtot_in   = mtot
+    mtot_in   = mtot_accounted
     if (id==master .and. iverbose >= 1) then
        write(iprint,'(1x,a)') 'Setting initial values to verify conservation laws:'
     endif

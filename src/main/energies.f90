@@ -18,8 +18,8 @@ module energies
 !
 ! :Dependencies: boundary_dyn, centreofmass, dim, dust, eos, eos_piecewise,
 !   externalforces, gravwaveutils, io, kernel, metric_tools, mpiutils,
-!   nicil, options, part, ptmass, radiation_implicit, subgroup, timestep,
-!   units, utils_gr, viscosity
+!   nicil, options, part, particle_escape, ptmass, radiation_implicit,
+!   subgroup, timestep, units, utils_gr, viscosity
 !
  use dim,   only:maxdusttypes,maxdustsmall,track_lum
  use units, only:utime
@@ -28,6 +28,9 @@ module energies
  logical,         public    :: gas_only,track_mass
  real,            public    :: ekin,etherm,emag,epot,etot,eacc,totmom,angtot,mtot,xyzcom(3)
  real,            public    :: ekinacc,ethermacc,emagacc,epotacc,eradacc,etotall
+ real,            public    :: etot_accounted,mtot_accounted,ptot_accounted,ltot_accounted
+ integer,         public    :: iev_nescape=0,iev_mescape=0,iev_eescape=0,iev_escadjust=0,&
+                               iev_eaccounted=0,iev_maccounted=0,iev_paccounted=0,iev_laccounted=0
  real,            public    :: hdivBonB_ave,hdivBonB_max
  real,            public    :: vrms,rmsmach,accretedmass,mdust(maxdusttypes),mgas
  real,            public    :: xcom,ycom,zcom,xmom,ymom,zmom,angx,angy,angz
@@ -63,6 +66,7 @@ contains
 !+
 !----------------------------------------------------------------
 subroutine compute_energies(t)
+ use particle_escape, only:get_escape_totals,n_escaped
  use dim,            only:maxp,maxvxyzu,maxalpha,maxtypes,mhd_nonideal,&
                           use_dust,maxdusttypes,do_radiation,gr,use_krome,&
                           use_apr,use_sinktree,maxpsph
@@ -99,6 +103,7 @@ subroutine compute_energies(t)
  use radiation_implicit, only:rad_errorE,rad_errorU,its_global
  real, intent(in) :: t
  integer :: iregime,idusttype,ierr
+ real    :: escaped_mass,escaped_mom(3),escaped_ang(3),escaped_energy(6)
  real    :: ev_data_thread(4,0:inumev)
  real    :: xi,yi,zi,hi,vxi,vyi,vzi,v2i,Bxi,Byi,Bzi,Bi,B2i,rhoi
  real    :: xmomacc,ymomacc,zmomacc,angaccx,angaccy,angaccz,dm
@@ -713,6 +718,24 @@ subroutine compute_energies(t)
  angy = reduceall_mpi('+',angy)
  angz = reduceall_mpi('+',angz)
  angtot = sqrt(angx*angx + angy*angy + angz*angz)
+
+ ! Frozen exports are separate from live state. The measured h/tree rebuilding
+ ! adjustment is reported but EXCLUDED from the physical conservation budget.
+ call get_escape_totals(escaped_mass,escaped_mom,escaped_ang,escaped_energy)
+ etot_accounted = etot+sum(escaped_energy(1:5))
+ mtot_accounted = mtot+escaped_mass
+ ptot_accounted = sqrt((xmom+escaped_mom(1))**2+(ymom+escaped_mom(2))**2+(zmom+escaped_mom(3))**2)
+ ltot_accounted = sqrt((angx+escaped_ang(1))**2+(angy+escaped_ang(2))**2+(angz+escaped_ang(3))**2)
+ if (iev_nescape > 0) then
+    ev_data(iev_sum,iev_nescape) = real(n_escaped)
+    ev_data(iev_sum,iev_mescape) = escaped_mass
+    ev_data(iev_sum,iev_eescape) = sum(escaped_energy(1:5))
+    ev_data(iev_sum,iev_escadjust) = escaped_energy(6)
+    ev_data(iev_sum,iev_eaccounted) = etot_accounted
+    ev_data(iev_sum,iev_maccounted) = mtot_accounted
+    ev_data(iev_sum,iev_paccounted) = ptot_accounted
+    ev_data(iev_sum,iev_laccounted) = ltot_accounted
+ endif
 
  vrms    = reduceall_mpi('+',vrms)
  rmsmach = reduceall_mpi('+',rmsmach)
