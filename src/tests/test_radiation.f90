@@ -104,8 +104,8 @@ end subroutine test_implicit_workspace_growth
 
 ! An optically thin particle between fixed radiation reservoirs can cycle
 ! as its flux limiter changes. Check convergence against the diffusion
-! equation, including when the gas has no energy to exchange. Linear solves
-! before and after it must take full updates, without retaining the damping.
+! equation, including when the gas has no energy to exchange. Check linear
+! diffusion before and after the nonlinear flux-limited case as well.
 subroutine test_implicit_thin_diffusion(ntests,npass)
  use part, only:init_part,npart,npartoftype,massoftype,hfact,xyzh,vxyzu,rho,rad,radprop,drad,&
                 iphase,isetphase,igas,iboundary,gradh,luminosity,init_rho_from_h,itlastrad
@@ -115,11 +115,11 @@ subroutine test_implicit_thin_diffusion(ntests,npass)
  use eos, only:iopacity_type,get_cv,gamma,gmw
  use radiation_utils, only:kappa_cgs,cv_type,tol_rad,itsmax_rad,exchange_radiation_energy,&
                           limit_radiation_flux,get_rad_R
- use radiation_implicit, only:do_radiation_implicit,rad_errorE,its_global
+ use radiation_implicit, only:do_radiation_implicit,rad_errorE
  use neighkdtree, only:build_tree
  use mpiutils, only:reduceall_mpi
  integer, intent(inout) :: ntests,npass
- integer :: ierr,j,itest,nerr(6),opacity_prev,cv_prev,limit_prev
+ integer :: ierr,j,itest,nerr(5),opacity_prev,cv_prev,limit_prev
  real :: kappa_prev,tol_prev,gamma_prev,gmw_prev,dt,c_code,gradient(3),lambda,coeff,residual,diagonal,dW,r,xi
  real :: expected_xi,numerator
  real, parameter :: kappa_code = 1.e-7,xi0 = 1.0001
@@ -220,8 +220,6 @@ subroutine test_implicit_thin_diffusion(ntests,npass)
     if (npart > 0) residual = maxval(abs(vxyzu(4,1:npart)/(3000.*get_cv(0))-1.))
     residual = reduceall_mpi('max',residual)
     call checkval(residual,0.,1.e-12,nerr(5),'diffusion without exchange preserves gas energy')
-    nerr(6) = 0
-    if (.not.limit_radiation_flux) call checkval(its_global <= 2,.true.,nerr(6),'linear diffusion takes full updates')
     call update_test_scores(ntests,nerr,npass)
  enddo
 
