@@ -18,9 +18,9 @@ module radiation_implicit
 !
 ! :Runtime parameters: None
 !
-! :Dependencies: boundary, derivutils, dim, eos, implicit, io, kernel,
-!   mpiradiation, mpiutils, neighcompact, part, physcon, quartic,
-!   radiation_utils, timing, units
+! :Dependencies: boundary, derivutils, dim, eos, implicit, io,
+!   ionization_mod, kernel, mpiradiation, mpiutils, neighcompact, part,
+!   physcon, quartic, radiation_utils, timing, units
 !
  use part,            only:ikappa,ilambda,iedd,idkappa,iradxi,icv,ifluxx,ifluxy,ifluxz,igas,&
                            rho,get_pmass,imu,itlastrad
@@ -31,7 +31,8 @@ module radiation_implicit
  implicit none
  integer, parameter :: ierr_failed_to_converge = 1,&
                        ierr_negative_opacity = 2, &
-                       ierr_neighbourlist_empty = 3
+                       ierr_neighbourlist_empty = 3,&
+                       ierr_thermal_not_converged = 4
  integer, parameter :: gas_dust_collisional_term_type = 0
  ! particles handed to a thread at a time in the solver loops: one at a time spends most
  ! of the loop contending for iterations, while much larger chunks leave threads idle at
@@ -53,7 +54,7 @@ module radiation_implicit
  character(len=*), parameter :: label = 'radiation_implicit'
 
  private
- public :: do_radiation_implicit,ierr_failed_to_converge
+ public :: do_radiation_implicit,ierr_failed_to_converge,ierr_thermal_not_converged
  public :: tol_rad ! so that use radiation_implicit, only:tol_rad works
 
 contains
@@ -87,6 +88,128 @@ real function get_cv_particle(i,rhoi,ui,temperature_guess) result(cv)
  cv = get_cv(cv_type,rhoi,ui)
 
 end function get_cv_particle
+
+!---------------------------------------------------------
+!+
+!  Schur complement of the gas and radiation energy equations,
+!  evaluated with the forward gas+recombination EOS at each trial T.
+!  All energies are specific energies in code units; T is in K.
+!+
+!---------------------------------------------------------
+subroutine thermal_temperature_function(temp,rhocgs,X,Y,gasdenom,source,emission,func,derivative,ugas)
+ use ionization_mod, only:get_erec_cveff
+ use physcon, only:Rg
+ use units, only:unit_ergg
+ real, intent(in) :: temp,rhocgs,X,Y,gasdenom,source,emission
+ real, intent(out) :: func,derivative,ugas
+ real :: erec,cveff,derecdT,dcveffdlnT,dudT
+
+ ! Reuse the same ionization routine and gas-energy relation as the
+ ! forward EOS. Its derivative estimate proposes Newton steps only;
+ ! acceptance uses the actual function and the bracket.
+ call get_erec_cveff(log10(rhocgs),temp,X,Y,erec,cveff,derecdT,dcveffdlnT)
+ ugas = (Rg*cveff*temp+erec)/unit_ergg
+ dudT = Rg*(cveff+dcveffdlnT)+derecdT
+ func = gasdenom*ugas + emission*temp**4 - source
+ derivative = gasdenom*dudT/unit_ergg + 4.*emission*temp**3
+
+end subroutine thermal_temperature_function
+
+!---------------------------------------------------------
+!+
+!  Solve the local implicit energy equations at fixed transport
+!  coefficients and opacity. A and B retain radiation and gas work:
+!    B*u - Usource = beta*xi - emit*T**4
+!    (A+beta)*xi = Esource + emit*T**4.
+!  Their Schur complement is monotone for positive A, B and opacity.
+!  Newton steps are safeguarded by a temperature bracket.
+!+
+!---------------------------------------------------------
+subroutine solve_thermal_temperature(i,rhoi,tempguess,A,B,Usource,Esource,beta,emit,ugas,xi,temp,ierr)
+ use, intrinsic :: ieee_arithmetic, only:ieee_is_finite
+ use eos, only:X_in,Z_in
+ use units, only:unit_density
+ integer, intent(in) :: i
+ real, intent(in) :: rhoi,tempguess,A,B,Usource,Esource,beta,emit
+ real, intent(out) :: ugas,xi,temp
+ integer, intent(out) :: ierr
+ real :: X,Y,rhocgs,source,emission,f,df,flo,fhi,tlo,thi,tnew,urad,root_tol
+ integer :: n
+
+ ierr = ierr_failed_to_converge
+ ugas = 0.
+ xi = 0.
+ temp = tempguess
+ if (.not.all(ieee_is_finite([rhoi,tempguess,A,B,Usource,Esource,beta,emit]))) return
+ if (rhoi<=0. .or. tempguess<=0. .or. A<=0. .or. B<=0. .or. beta<0. .or. emit<0.) return
+ if (Esource<0.) return
+ X = X_in
+ Y = 1.-X_in-Z_in
+ if (use_var_comp) then
+    X = particle_eos_vars(iX,i)
+    Y = 1.-X-particle_eos_vars(iZ,i)
+ endif
+ rhocgs = rhoi*unit_density
+ source = Usource + (beta/(A+beta))*Esource
+ emission = (A/(A+beta))*emit
+ if (.not.ieee_is_finite(source) .or. source<=0.) return
+ root_tol = max(8.*epsilon(1.),min(1.e-13,0.01*tol_rad))
+ call thermal_temperature_function(temp,rhocgs,X,Y,B,source,emission,f,df,ugas)
+ if (.not.all(ieee_is_finite([f,df,ugas]))) return
+ if (df<=0. .or. ugas<=0.) return
+ ! Reuse the first EOS evaluation when the current temperature already
+ ! satisfies the local equation; transport verification still runs.
+ if (abs(f)>root_tol*source) then
+    tlo = temp
+    thi = temp
+    flo = f
+    fhi = f
+    do n=1,64
+       if (flo<=0. .and. fhi>=0.) exit
+       if (flo>0.) then
+          tlo = 0.5*tlo
+          call thermal_temperature_function(tlo,rhocgs,X,Y,B,source,emission,flo,df,ugas)
+       else
+          thi = 2.*thi
+          call thermal_temperature_function(thi,rhocgs,X,Y,B,source,emission,fhi,df,ugas)
+       endif
+       if (.not.all(ieee_is_finite([flo,fhi,df,ugas]))) return
+    enddo
+    if (flo>0. .or. fhi<0.) return
+
+    do n=1,100
+       call thermal_temperature_function(temp,rhocgs,X,Y,B,source,emission,f,df,ugas)
+       if (.not.all(ieee_is_finite([f,df,ugas]))) return
+       if (df<=0. .or. ugas<=0.) return
+       if (abs(f)<=root_tol*source) exit
+       if (f>0.) then
+          thi = temp
+       else
+          tlo = temp
+       endif
+       tnew = temp-f/df
+       if (tnew<=tlo+0.1*(thi-tlo) .or. tnew>=thi-0.1*(thi-tlo)) tnew = 0.5*(tlo+thi)
+       if (tnew==temp) return
+       temp = tnew
+    enddo
+    if (n>100) return
+ endif
+
+ ! Recover the larger reservoir from the summed equations, avoiding
+ ! cancellation in a small gas or radiation energy. This is the local
+ ! discrete energy balance, including diffusion and both work terms.
+ urad = (Esource + emit*temp**4)/(A+beta)
+ if (B*ugas<=A*urad) then
+    xi = (Esource-(B*ugas-Usource))/A
+ else
+    xi = urad
+    ugas = (Usource+(Esource-A*xi))/B
+ endif
+ if (.not.all(ieee_is_finite([ugas,xi]))) return
+ if (ugas<=0. .or. xi<0.) return
+ ierr = 0
+
+end subroutine solve_thermal_temperature
 
 !---------------------------------------------------------
 !+
@@ -138,6 +261,12 @@ subroutine do_radiation_implicit(dt,time,npart,rad,xyzh,vxyzu,radprop,drad,ierr)
                                  rad_errorE,rad_errorU,moresweep,ierr)
        if (failed .or. moresweep) then
           ierr = ierr_failed_to_converge
+          if (cv_type==20 .and. .not.dustRT) then
+             ierr = ierr_thermal_not_converged
+             call warning(label,'EOS-coupled solve failed; unfinished energies were not accepted')
+             moresweep = .false.
+             exit over_substeps
+          endif
           call warning('radiation_implicit','integration failed - using U and E values anyway')
           moresweep = .false.
           !exit over_substeps
@@ -290,12 +419,12 @@ subroutine do_radiation_onestep(dt,time,npart,rad,xyzh,vxyzu,radprop,origEU,EU0,
  real,    intent(out)   :: maxerrE2,maxerrU2
  real,    intent(inout) :: EU0(:,:)
  integer              :: its,nedges,nslow(npart)
- real                 :: errmax(3)
+ real                 :: errmax(4)
  real                 :: maxerrE2last,maxerrU2last,maxerrE2last2,maxerrU2last2,omega,maxerrE2prev2,maxerrU2prev2
  real                 :: dUlast(npart)
  real(kind=4)         :: tlast,tcpulast,t1,tcpu1
  character(len=100)   :: warningstr
- logical              :: converged,stop_iterations,damp_oscillations
+ logical              :: converged,stop_iterations,damp_oscillations,verify_solution
  real, parameter      :: limitcycletol = 1.e-3
  real, parameter      :: bignumber = 1.e29
 
@@ -306,6 +435,7 @@ subroutine do_radiation_onestep(dt,time,npart,rad,xyzh,vxyzu,radprop,origEU,EU0,
  maxerrE2 = 0.
  maxerrU2 = 0.
  omega = 1.  ! default relaxation parameter (1 is equivalent to the Gauss-Seidel method)
+ verify_solution = .false.
  ierr = 0
 
  call allocate_memory_implicit(npart,radkern,hfact,ierr)
@@ -338,9 +468,9 @@ subroutine do_radiation_onestep(dt,time,npart,rad,xyzh,vxyzu,radprop,origEU,EU0,
  !$omp shared(tlast,tcpulast,t1,tcpu1,ncompact,ncompactlocal,npart,icompactmax,dt,time,its_global) &
  !$omp shared(xyzh,vxyzu,ivar,ijvar,varinew,radprop,rad,vari,varij,varij2,origEU,EU0,mask,rho) &
  !$omp shared(pdvvisc,dvdx,nucleation,dust_temp,eos_vars,drad,fxyzu,implicit_radiation_store_drad) &
- !$omp shared(exchange_radiation_energy) &
+ !$omp shared(exchange_radiation_energy,cv_type) &
  !$omp shared(converged,stop_iterations,maxerrE2,maxerrU2,maxerrE2last,maxerrU2last,itsmax_rad) &
- !$omp shared(moresweep,tol_rad,iverbose,ierr,errmax) &
+ !$omp shared(moresweep,tol_rad,iverbose,ierr,errmax,verify_solution) &
  !$omp shared(maxerrE2last2,maxerrU2last2,maxerrE2prev2,maxerrU2prev2,omega,its,dUlast,nslow,damp_oscillations)
  call fill_arrays(ncompact,ncompactlocal,npart,icompactmax,dt,time,&
                   xyzh,vxyzu,ivar,ijvar,rad,radprop,vari,varij,varij2,EU0)
@@ -365,6 +495,15 @@ subroutine do_radiation_onestep(dt,time,npart,rad,xyzh,vxyzu,radprop,origEU,EU0,
 
  iterations: do while (.not.stop_iterations)
 
+    ! EOS-coupled particles must be revisited when neighbours or opacities
+    ! change. A particle's small previous correction is not a global residual.
+    if (cv_type==20 .and. .not.dustRT) then
+       !$omp single
+       mask = .true.
+       !$omp end single
+       call mask_updated_particles(ncompactlocal,ivar,vari,mask)
+    endif
+
     !$omp single
     call get_timings(t1,tcpu1)
     !$omp end single
@@ -384,7 +523,7 @@ subroutine do_radiation_onestep(dt,time,npart,rad,xyzh,vxyzu,radprop,origEU,EU0,
                                      radprop,rad,origEU,varinew,EU0,&
                                      pdvvisc,dvdx,nucleation,dust_temp,eos_vars,drad,fxyzu,&
                                      mask,implicit_radiation_store_drad,moresweep,maxerrE2,maxerrU2,omega,&
-                                     dUlast,nslow,damp_oscillations)
+                                     dUlast,nslow,damp_oscillations,verify_solution)
 
     !$omp single
     call do_timing('radupdate',t1,tcpu1)
@@ -394,10 +533,11 @@ subroutine do_radiation_onestep(dt,time,npart,rad,xyzh,vxyzu,radprop,origEU,EU0,
     ! Count sweeps and synchronize errors before any thread decides to stop.
     its = its + 1
     if (mpi) then
-       errmax = reduceall_mpi('max',[maxerrE2,maxerrU2,merge(1.,0.,damp_oscillations)])
+       errmax = reduceall_mpi('max',[maxerrE2,maxerrU2,merge(1.,0.,damp_oscillations),merge(1.,0.,moresweep)])
        maxerrE2 = errmax(1)
        maxerrU2 = errmax(2)
        damp_oscillations = errmax(3) > 0.
+       moresweep = errmax(4) > 0.
     endif
     ! A component already below tolerance must not trigger cycle damping.
     maxerrE2prev2 = bignumber
@@ -408,6 +548,17 @@ subroutine do_radiation_onestep(dt,time,npart,rad,xyzh,vxyzu,radprop,origEU,EU0,
        print*,'iteration: ',its,' error = ',maxerrE2,maxerrU2,count(mask),'omega = ',omega
     endif
     converged = (maxerrE2 <= tol_rad .and. maxerrU2 <= tol_rad)
+    if (cv_type==20 .and. .not.dustRT) then
+       converged = converged .and. .not.moresweep
+       ! Verify the accepted candidate with freshly recomputed neighbour,
+       ! opacity and tensor coefficients, without changing its energies.
+       if (verify_solution) then
+          verify_solution = .false.
+       elseif (converged) then
+          verify_solution = .true.
+          converged = .false.
+       endif
+    endif
     maxerrU2last2 = maxerrU2last
     maxerrE2last2 = maxerrE2last
     maxerrU2last = maxerrU2
@@ -422,6 +573,7 @@ subroutine do_radiation_onestep(dt,time,npart,rad,xyzh,vxyzu,radprop,origEU,EU0,
     ! All threads must decide to stop in the same synchronized region.
     ! Reading its after this barrier races with the next iteration's increment.
     stop_iterations = converged .or. its >= itsmax_rad
+    if (cv_type==20 .and. .not.dustRT) stop_iterations = stop_iterations .or. moresweep
     !$omp end single
 
  enddo iterations
@@ -437,12 +589,18 @@ subroutine do_radiation_onestep(dt,time,npart,rad,xyzh,vxyzu,radprop,origEU,EU0,
           trim(label)//': succeeded with ',its_global,' iterations: xi err:',maxerrE2,' u err:',maxerrU2
  else
     write(warningstr,'(a,es10.3,a,es10.3)') 'maximum iterations reached: xi err:',maxerrE2,' uerr:',maxerrU2
+    if (its<itsmax_rad) warningstr = 'local EOS temperature solve failed before the iteration limit'
     call warning(trim(label),warningstr)
     moresweep = .true.
  endif
 
  nit = its
  call do_timing('radits',tlast,tcpulast)
+ if (.not.converged .and. cv_type==20 .and. .not.dustRT) then
+    failed = .true.
+    ierr = ierr_thermal_not_converged
+    return
+ endif
  call store_radiation_results(ncompactlocal,npart,ivar,EU0,rad,radprop,vxyzu,time)
  call do_timing('radstore',tlast,tcpulast)
 
@@ -776,7 +934,7 @@ end subroutine calc_diffusion_term
 subroutine update_gas_radiation_energy(ivar,vari,npart,ncompactlocal,&
                                        radprop,rad,origEU,varinew,EU0,&
                                        pdvvisc,dvdx,nucleation,dust_temp,eos_vars,drad,fxyzu, &
-                                       mask,store_drad,moresweep,maxerrE2,maxerrU2,omega,dUlast,nslow,damp_oscillations)
+                                       mask,store_drad,moresweep,maxerrE2,maxerrU2,omega,dUlast,nslow,damp_oscillations,verify_only)
  use, intrinsic :: ieee_arithmetic, only:ieee_is_nan
  use io,      only:fatal,error
  use units,   only:get_radconst_code,get_c_code,unit_density
@@ -793,11 +951,11 @@ subroutine update_gas_radiation_energy(ivar,vari,npart,ncompactlocal,&
  real,         intent(inout) :: dUlast(npart)
  integer,      intent(inout) :: nslow(npart)
  real,         intent(out)   :: maxerrE2,maxerrU2
- logical,      intent(in)    :: store_drad
+ logical,      intent(in)    :: store_drad,verify_only
  logical,      intent(out)   :: moresweep,damp_oscillations
  logical,      intent(inout) :: mask(npart)
- integer             :: i,n,ieqtype,ierr
- logical             :: moresweep2,skip_quartic
+ integer             :: i,n,ieqtype,ierr,thermal_ierr
+ logical             :: moresweep2,skip_quartic,use_temperature_solve
  real                :: dti,rhoi,diffusion_numerator,diffusion_denominator,gradEi2,gradvPi,rpdiag,rpall
  real                :: radpresdenom,stellarradiation,gas_temp,xnH2,betaval,gammaval,tfour,betaval_d,chival
  real                :: gas_dust_val,dust_tempi,dust_kappai,a_code,c_code,dustgammaval,gas_dust_cooling
@@ -807,9 +965,11 @@ subroutine update_gas_radiation_energy(ivar,vari,npart,ncompactlocal,&
  real                :: residualE,residualU,maxerrU2old,Tgas4,Trad4,ck,ack
  real                :: Ei,Ui,cvi,opacityi,eddi
  real                :: maxerrE2i,maxerrU2i,dUi
+ real                :: A,B,Usource,Esource,thermal_error,energy_error,Tnew
 
  a_code = get_radconst_code()
  c_code = get_c_code()
+ use_temperature_solve = cv_type==20 .and. .not.dustRT
  !--reset by one thread, so that a late thread cannot clear a failure flagged by another
  !$omp single
  moresweep = .false.
@@ -826,10 +986,15 @@ subroutine update_gas_radiation_energy(ivar,vari,npart,ncompactlocal,&
  !$omp private(e_planetesimali,u4term,u1term,u0term,pcoleni,pres_numerator,pres_denominator,moresweep2,mui,ierr) &
  !$omp private(residualE,residualU,maxerrU2old,gas_temp,ieqtype,unit_density,Tgas4,Trad4,ck,ack) &
  !$omp private(maxerrE2i,maxerrU2i,dUi) &
+ !$omp private(A,B,Usource,Esource,thermal_error,energy_error,Tnew,thermal_ierr) &
  !$omp reduction(max:maxerrE2,maxerrU2) reduction(.or.:damp_oscillations)
  main_loop: do n = 1,ncompactlocal
     i = ivar(3,n)
 
+    if (use_temperature_solve .and. iamtype(iphase(i))==iboundary) then
+       mask(i) = .false.
+       cycle main_loop
+    endif
     if (mask(i)) then
        dti = vari(1,n)
        rhoi = vari(2,n)
@@ -936,83 +1101,114 @@ subroutine update_gas_radiation_energy(ivar,vari,npart,ncompactlocal,&
        if (.not.exchange_radiation_energy) ck = 0.
        ack = a_code*ck
 
-       betaval  = ck*rhoi*dti
-       chival   = dti*(diffusion_denominator-radpresdenom/Ei)-betaval
-       gammaval = ack/cvi**4
-       tfour    = ack*(Trad4 - Tgas4)
-       u4term   = gammaval*dti*(dti*(diffusion_denominator-radpresdenom/Ei) - 1.)
-       u1term   = (chival-1.)*(1.-dti*pres_denominator + dti*gas_dust_val/cvi) &
-                   - betaval*dti*gas_dust_val/cvi
-       u0term   = betaval*(origEU(1,i) - dti*gas_dust_val*dust_tempi + dti*dust_heating) + &
-                  (chival-1.)*(-origEU(2,i) - dti*pres_numerator - dti*e_planetesimali &
-                  - dti*gas_dust_val*dust_tempi - dti*cosmic_ray + dti*cooling_line - dti*photoelectric &
-                  - dti*h2form + dti*dust_term) + dti*diffusion_numerator*betaval &
-                  + stellarradiation*betaval - (chival-1.)*pcoleni
-
-       if ((u1term > 0. .and. u0term > 0. .or. u1term < 0. .and. u0term < 0.) .or. ieee_is_nan(u0term)) then
-          !$omp critical(quart)
-          print *,"ngs ",u4term,u1term,u0term,betaval,chival,gammaval
-          print *,"    ",EU0(4,i),rhoi,dti
-          print *,"    ",diffusion_denominator,diffusion_numerator
-          print *,"    ",pres_denominator,pres_numerator !,uradconst
-          print *,"    ",radpresdenom,Ei,Ui
-          print *,"    ",c_code,origEU(1,i),origEU(2,i)
-          !$omp end critical(quart)
-          !$omp critical (moresweepset)
-          moresweep = .true.
-          !$omp end critical (moresweepset)
-          cycle main_loop
-       endif
-
-       if (.not.skip_quartic .and. u4term==0.) then
-          ! Without exchange the gas equation is linear; normalising the
-          ! quartic by u4term would divide by zero.
-          U1i = -u0term/u1term
-          U1i = (1.-omega)*EU0(2,i) + omega*U1i
-          skip_quartic = .true.
-       endif
-       if (.not. skip_quartic) then
-          u1term = u1term/u4term
-          u0term = u0term/u4term
-          moresweep2 = .false.
-          call solve_quartic(u1term,u0term,Ui,U1i,moresweep2,ierr)  ! U1i is the quartic solution
-          U1i = (1.-omega)*EU0(2,i) + omega*U1i  ! successive over-relaxation
-          if (ierr /= 0) then
-             print*,'Error in solve_quartic'
-             print*,'i=',i,'u1term=',u1term,'u0term=',u0term,'EU0(2,i)=',Ui,'U1i=',U1i,'moresweep=',moresweep
-             print*,"info: ",Tgas
-             print*,"info2: ",u0term,u1term,u4term,gammaval,opacityi,cvi
-             print*,"info3: ",chival,betaval,dti,rhoi
-             print*,"info4: ",pres_denominator,origEU(1,i),pres_numerator
-             print*,"info5: ",diffusion_numerator,stellarradiation,diffusion_denominator
-             print*,"info6: ",radpresdenom,Ei
-             print*,"Tgas: ",Tgas," Trad:",Trad4**0.25,' ack*(Tgas^4 - Trad^4): ',tfour
-
-             call fatal('solve_quartic','Fail to solve')
-          endif
-
-          if (moresweep2) then
+       if (use_temperature_solve) then
+          betaval = ck*rhoi*dti
+          tfour = ack*(Trad4-Tgas4)
+          A = 1.-dti*(diffusion_denominator-gradvPi)
+          B = 1.-dti*pres_denominator
+          Usource = origEU(2,i)+dti*pres_numerator
+          Esource = origEU(1,i)+dti*diffusion_numerator+stellarradiation
+          call solve_thermal_temperature(i,rhoi,Tgas,A,B,Usource,Esource,betaval,dti*ack,U1i,E1i,Tnew,thermal_ierr)
+          if (thermal_ierr/=0) then
+             maxerrE2 = huge(1.)
+             maxerrU2 = huge(1.)
              !$omp critical (moresweepset)
+             if (.not.moresweep) then
+                call error(label,'EOS temperature solve failed for particle',i)
+                print *, 'rho,T,dt,A,B,Usource,Esource,kappa:',rhoi,Tgas,dti,A,B,Usource,Esource,opacityi
+             endif
              moresweep = .true.
-             print*,"info: ",Tgas
-             print*,"info2: ",u0term,u1term,u4term,gammaval,opacityi,cvi
-             print*,"info3: ",chival,betaval,dti
-             print*,"info4: ",pres_denominator,origeu(1,i),pres_numerator
-             print*,"info5: ",diffusion_numerator,stellarradiation,diffusion_denominator
-             print*,"info6: ",radpresdenom,Ei
-             print*,"info7: ",cosmic_ray,heatingisri
-             print*,"info8: ",cooling_line,photoelectric,h2form
              !$omp end critical (moresweepset)
              cycle main_loop
           endif
-       endif
+          ! Independent residuals of the current iterate, before relaxation:
+          ! the Schur equation and the summed energy balance. Scaling the
+          ! Schur equation avoids subtracting large stiff exchange rates.
+          thermal_error = abs(B*Ui-Usource-(betaval/(A+betaval))*Esource &
+                              +(A/(A+betaval))*dti*ack*Tgas4) &
+                          /max(abs(B*Ui),abs(Usource),abs((betaval/(A+betaval))*Esource),tiny(1.))
+          energy_error = abs((B*Ui-Usource)+(A*Ei-Esource)) &
+                         /max(abs(Ui)+abs(Ei),abs(origEU(2,i))+abs(origEU(1,i)), &
+                              abs(dti*pres_numerator),tiny(1.))
+       else
+          betaval  = ck*rhoi*dti
+          chival   = dti*(diffusion_denominator-radpresdenom/Ei)-betaval
+          gammaval = ack/cvi**4
+          tfour    = ack*(Trad4 - Tgas4)
+          u4term   = gammaval*dti*(dti*(diffusion_denominator-radpresdenom/Ei) - 1.)
+          u1term   = (chival-1.)*(1.-dti*pres_denominator + dti*gas_dust_val/cvi) &
+                      - betaval*dti*gas_dust_val/cvi
+          u0term   = betaval*(origEU(1,i) - dti*gas_dust_val*dust_tempi + dti*dust_heating) + &
+                     (chival-1.)*(-origEU(2,i) - dti*pres_numerator - dti*e_planetesimali &
+                     - dti*gas_dust_val*dust_tempi - dti*cosmic_ray + dti*cooling_line - dti*photoelectric &
+                     - dti*h2form + dti*dust_term) + dti*diffusion_numerator*betaval &
+                     + stellarradiation*betaval - (chival-1.)*pcoleni
 
-       E1i = (origEU(1,i) + dti*diffusion_numerator &
-                          + gammaval*dti*U1i**4 &
-                          + dustgammaval*dti &
-                          + dti*gas_dust_val*(U1i/cvi - dust_tempi) &
-                          + dti*dust_heating &
-                          + stellarradiation)/(1.-chival)
+          if ((u1term > 0. .and. u0term > 0. .or. u1term < 0. .and. u0term < 0.) .or. ieee_is_nan(u0term)) then
+             !$omp critical(quart)
+             print *,"ngs ",u4term,u1term,u0term,betaval,chival,gammaval
+             print *,"    ",EU0(4,i),rhoi,dti
+             print *,"    ",diffusion_denominator,diffusion_numerator
+             print *,"    ",pres_denominator,pres_numerator !,uradconst
+             print *,"    ",radpresdenom,Ei,Ui
+             print *,"    ",c_code,origEU(1,i),origEU(2,i)
+             !$omp end critical(quart)
+             !$omp critical (moresweepset)
+             moresweep = .true.
+             !$omp end critical (moresweepset)
+             cycle main_loop
+          endif
+
+          if (.not.skip_quartic .and. u4term==0.) then
+             ! Without exchange the gas equation is linear; normalising the
+             ! quartic by u4term would divide by zero.
+             U1i = -u0term/u1term
+             U1i = (1.-omega)*EU0(2,i) + omega*U1i
+             skip_quartic = .true.
+          endif
+          if (.not. skip_quartic) then
+             u1term = u1term/u4term
+             u0term = u0term/u4term
+             moresweep2 = .false.
+             call solve_quartic(u1term,u0term,Ui,U1i,moresweep2,ierr)  ! U1i is the quartic solution
+             U1i = (1.-omega)*EU0(2,i) + omega*U1i  ! successive over-relaxation
+             if (ierr /= 0) then
+                print*,'Error in solve_quartic'
+                print*,'i=',i,'u1term=',u1term,'u0term=',u0term,'EU0(2,i)=',Ui,'U1i=',U1i,'moresweep=',moresweep
+                print*,"info: ",Tgas
+                print*,"info2: ",u0term,u1term,u4term,gammaval,opacityi,cvi
+                print*,"info3: ",chival,betaval,dti,rhoi
+                print*,"info4: ",pres_denominator,origEU(1,i),pres_numerator
+                print*,"info5: ",diffusion_numerator,stellarradiation,diffusion_denominator
+                print*,"info6: ",radpresdenom,Ei
+                print*,"Tgas: ",Tgas," Trad:",Trad4**0.25,' ack*(Tgas^4 - Trad^4): ',tfour
+
+                call fatal('solve_quartic','Fail to solve')
+             endif
+
+             if (moresweep2) then
+                !$omp critical (moresweepset)
+                moresweep = .true.
+                print*,"info: ",Tgas
+                print*,"info2: ",u0term,u1term,u4term,gammaval,opacityi,cvi
+                print*,"info3: ",chival,betaval,dti
+                print*,"info4: ",pres_denominator,origeu(1,i),pres_numerator
+                print*,"info5: ",diffusion_numerator,stellarradiation,diffusion_denominator
+                print*,"info6: ",radpresdenom,Ei
+                print*,"info7: ",cosmic_ray,heatingisri
+                print*,"info8: ",cooling_line,photoelectric,h2form
+                !$omp end critical (moresweepset)
+                cycle main_loop
+             endif
+          endif
+
+          E1i = (origEU(1,i) + dti*diffusion_numerator &
+                             + gammaval*dti*U1i**4 &
+                             + dustgammaval*dti &
+                             + dti*gas_dust_val*(U1i/cvi - dust_tempi) &
+                             + dti*dust_heating &
+                             + stellarradiation)/(1.-chival)
+       endif
        dUcomb = pres_numerator + pres_denominator*Ui + tfour &
               - gas_dust_cooling + cosmic_ray - cooling_line &
               + photoelectric + h2form + e_planetesimali + pcoleni
@@ -1036,7 +1232,7 @@ subroutine update_gas_radiation_energy(ivar,vari,npart,ncompactlocal,&
           print*,"info6: ",radpresdenom,Ei
           !$omp end critical (moresweepset)
        endif
-       if (E1i <= 0.) then
+       if (E1i<0. .or. (E1i==0. .and. .not.use_temperature_solve)) then
           !$omp critical (moresweepset)
           moresweep=.true.
           call error(label,'e has gone negative',i)
@@ -1045,13 +1241,17 @@ subroutine update_gas_radiation_energy(ivar,vari,npart,ncompactlocal,&
        !
        ! And the error is...
        !
-       if (Tgas >= 0.) then
+       if (use_temperature_solve) then
+          maxerrE2i = abs(Ei-E1i)/max(abs(E1i),tiny(1.))
+          residualE = 0.
+       elseif (Tgas >= 0.) then
           maxerrE2i = abs((Ei - E1i)/E1i)
           residualE = 0.
        else
           maxerrE2i = abs((origEU(1,i) + (dEcomb)*dti - E1i)/E1i)
           residualE = origEU(1,i) + (dEcomb)*dti - E1i
        endif
+       if (use_temperature_solve) maxerrE2i = max(maxerrE2i,energy_error)
        maxerrE2 = max(maxerrE2, maxerrE2i)
 
        if (Tgas >= 2000.) then
@@ -1062,7 +1262,9 @@ subroutine update_gas_radiation_energy(ivar,vari,npart,ncompactlocal,&
           maxerrU2i = abs((origEU(2,i)+(dUcomb)* dti - U1i)/U1i)
           residualU = origEU(2,i)+(dUcomb)*dti - U1i
        endif
+       if (use_temperature_solve) maxerrU2i = max(abs((Ui-U1i)/U1i),thermal_error)
        maxerrU2 = max(maxerrU2, maxerrU2i)
+       if (verify_only) cycle main_loop
        ! Require three slow sign reversals of an unconverged gas update.
        dUi = (U1i-Ui)/U1i
        if (abs(dUi) > tol_rad .and. dUi*dUlast(i) < 0. .and. abs(dUi) >= max_contraction*abs(dUlast(i))) then
@@ -1082,14 +1284,21 @@ subroutine update_gas_radiation_energy(ivar,vari,npart,ncompactlocal,&
        endif
        !
        !--Use half radiation corrections from the first sweep. Errors above use the full proposal.
-       if (mask(i)) E1i = 0.5*(Ei + E1i)
+       if (mask(i)) then
+          if (use_temperature_solve) then
+             U1i = Ui+omega*(U1i-Ui)
+          endif
+          E1i = 0.5*(Ei + E1i)
+       endif
        !
        !--Copy values
        !
        if (.not. iamtype(iphase(i))==iboundary) then
           EU0(1,i) = E1i
           EU0(2,i) = U1i
-          if (cv_type==20) then
+          if (use_temperature_solve .and. (omega==1. .or. .not.mask(i))) then
+             EU0(3,i) = U1i/Tnew
+          elseif (cv_type==20) then
              EU0(3,i) = get_cv_particle(i,rhoi,U1i,temperature_guess=Ui/cvi)
           else
              EU0(3,i) = get_cv_particle(i,rhoi,U1i)

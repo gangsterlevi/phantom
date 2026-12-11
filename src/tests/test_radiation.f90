@@ -53,6 +53,7 @@ subroutine test_radiation(ntests,npass)
  call test_implicit_workspace_growth(ntests,npass)
  call set_units(dist=au,mass=solarm,G=1.d0)
  call test_implicit_thin_diffusion(ntests,npass)
+ call test_implicit_thin_diffusion(ntests,npass,conversion=20)
  call test_exchange_terms(ntests,npass,use_implicit=.false.)
  call test_exchange_terms(ntests,npass,use_implicit=.true.)
 
@@ -106,7 +107,7 @@ end subroutine test_implicit_workspace_growth
 ! as its flux limiter changes. Check convergence against the diffusion
 ! equation, including when the gas has no energy to exchange. Check linear
 ! diffusion before and after the nonlinear flux-limited case as well.
-subroutine test_implicit_thin_diffusion(ntests,npass)
+subroutine test_implicit_thin_diffusion(ntests,npass,conversion)
  use part, only:init_part,npart,npartoftype,massoftype,hfact,xyzh,vxyzu,rho,rad,radprop,drad,&
                 iphase,isetphase,igas,iboundary,gradh,luminosity,init_rho_from_h,itlastrad
  use boundary, only:set_boundary
@@ -116,9 +117,11 @@ subroutine test_implicit_thin_diffusion(ntests,npass)
  use radiation_utils, only:kappa_cgs,cv_type,tol_rad,itsmax_rad,exchange_radiation_energy,&
                           limit_radiation_flux,get_rad_R
  use radiation_implicit, only:do_radiation_implicit,rad_errorE
+ use eos_gasradrec, only:init_eos_gasradrec
  use neighkdtree, only:build_tree
  use mpiutils, only:reduceall_mpi
  integer, intent(inout) :: ntests,npass
+ integer, intent(in), optional :: conversion
  integer :: ierr,j,itest,nerr(5),opacity_prev,cv_prev,limit_prev
  real :: kappa_prev,tol_prev,gamma_prev,gmw_prev,dt,c_code,gradient(3),lambda,coeff,residual,diagonal,dW,r,xi
  real :: expected_xi,numerator
@@ -136,6 +139,8 @@ subroutine test_implicit_thin_diffusion(ntests,npass)
  limiter_prev = limit_radiation_flux
  iopacity_type = 2
  cv_type = 0
+ if (present(conversion)) cv_type = conversion
+ if (cv_type==20) call init_eos_gasradrec(ierr)
  kappa_cgs = kappa_code*unit_opacity
  gamma = 5./3.
  gmw = 2.
@@ -462,14 +467,14 @@ end subroutine test_exchange_equilibrium_composition
 subroutine test_implicit_iteration_limit(ntests,npass)
  use part, only:npart,xyzh,vxyzu,rad,radprop,drad,itlastrad
  use radiation_utils, only:itsmax_rad,tol_rad
- use radiation_implicit, only:do_radiation_implicit,ierr_failed_to_converge,its_global
+ use radiation_implicit, only:do_radiation_implicit,ierr_thermal_not_converged,its_global
  use units, only:utime
  integer, intent(inout) :: ntests,npass
- integer :: limit,ierr,nerr(2),limit_prev
+ integer :: limit,ierr,nerr(4),limit_prev
  real :: tol_prev
- real, allocatable :: u0(:),xi0(:)
+ real, allocatable :: u0(:),xi0(:),xi_start(:)
 
- allocate(u0(npart),xi0(npart))
+ allocate(u0(npart),xi0(npart),xi_start(npart))
  u0 = vxyzu(4,1:npart)
  xi0 = rad(iradxi,1:npart)
  limit_prev = itsmax_rad
@@ -480,11 +485,14 @@ subroutine test_implicit_iteration_limit(ntests,npass)
     rad(iradxi,1:npart) = xi0
     ! Drive a local gas-radiation imbalance requiring more than a few sweeps.
     rad(iradxi,1) = 2.*xi0(1)
+    xi_start = rad(iradxi,1:npart)
     radprop(itlastrad,1:npart) = 0.
     itsmax_rad = limit
     call do_radiation_implicit(1.e-3/utime,1.e-3/utime,npart,rad,xyzh,vxyzu,radprop,drad,ierr)
-    call checkval(ierr,ierr_failed_to_converge,0,nerr(1),'implicit iteration cap returns nonconvergence status')
+    call checkval(ierr,ierr_thermal_not_converged,0,nerr(1),'implicit iteration cap rejects unfinished EOS step')
     call checkval(its_global,limit,0,nerr(2),'all threads stop at the radiation iteration cap')
+    call checkval(maxval(abs(vxyzu(4,1:npart)-u0)),0.,0.,nerr(3),'rejected step preserves gas energies')
+    call checkval(maxval(abs(rad(iradxi,1:npart)-xi_start)),0.,0.,nerr(4),'rejected step preserves radiation energies')
     call update_test_scores(ntests,nerr,npass)
  enddo
  vxyzu(4,1:npart) = u0

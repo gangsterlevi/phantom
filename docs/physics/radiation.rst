@@ -87,6 +87,28 @@ Hence the total internal energy per unit mass in this case is::
 Hence in this case **you need to set both the gas and radiation internal energies during
 the setup of the simulation**, or when injecting particles.
 
+For ordinary gas-radiation transport without the diffuse ISM dust model,
+use ``cv_type=20`` with ``ieos=20`` and ``implicit_radiation=T``. The local energy equations are solved in gas
+temperature using the full recombination EOS at each trial temperature.
+A safeguarded Newton iteration retains the existing diffusion and pressure-work
+terms, with opacity and the flux limiter refreshed by the outer iteration.
+Gas and radiation temperatures remain independent; recombination energy is
+already included in the gas internal energy.
+
+This EOS path revisits every particle being evolved on each outer sweep and
+checks the energy balance and a scaled thermal-equation residual as well as
+changes in the energies. Fixed half radiation corrections are retained.
+An unfinished EOS-coupled solve stops the run before its energies are stored.
+The existing quartic update is retained for other ``cv_type`` values.
+
+The focused regression can be run after building ``libphantom`` using::
+
+    python3 scripts/test_recombination_radiation.py
+
+It checks isolated exchange against an independent temperature solution,
+particle composition, spatial transport, prescribed work, zero radiation
+with exchange disabled, and rejection of unfinished EOS-coupled steps.
+
 As a first step, you can reproduce the gas + radiation equation of state above
 by assuming an infinite opacity, by setting the appropriate flag in the input file::
 
