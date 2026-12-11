@@ -351,13 +351,19 @@ corresponding requirement. A zero margin selects positive mechanical energy.
 The radius, density and h/r boundaries are inclusive. A check selecting every
 live gas particle is rejected.
 
-This currently supports nonperiodic Newtonian, single-process OpenMP runs
+This currently supports nonperiodic Newtonian, MPI and OpenMP runs
 with global timesteps and a single equal-mass gas type, without APR, MHD,
 dust, the sink tree, external forces or radius deletion (``rkill``). Unsupported
 enabled configurations are rejected. The physical removal of material also
 removes its subsequent gravity, pressure and radiation coupling; choose cuts
 where these interactions are negligible and check sensitivity to the cuts.
 No smoothing-length cap or radiation closure is introduced.
+
+Under MPI, the selection centre and unbound test use the global live system.
+Every rank rebuilds its live forces after any rank retires particles. The
+frozen catalogue is replicated across ranks; its exports are global totals
+and must not be summed again over ranks. No additional MPI escape setting is
+needed: enable ``escape_particles`` with the same cuts as in a serial run.
 
 The ``.ev`` file retains the live energy and adds ``n_escaped``,
 ``m_escaped``, ``e_escaped``, ``etot_acct``, ``mass_acct``,

@@ -358,6 +358,14 @@ contains the cumulative escaped-gas catalogue. Header ``nescaped`` is separate
 from ``nparttot`` and ``npartoftype``, which count the live arrays. The archive
 has schema ``escape_version=1``. No archive block is written if it is empty.
 
+MPI dumps write the global catalogue once, in block 3 of the master rank's
+data block. Other ranks have an empty block 3. Every reader loads the same
+catalogue, independently of the live particles assigned to it. Full dumps
+can therefore restart with a different MPI rank count, including serial
+to MPI and MPI to serial, without duplicating the exports. As with other
+Phantom full dumps, the native reader requires that one rank count divides
+the other.
+
 Each record retains ``iorig``, escape time, position, velocity, h, density,
 mass, viscosity alpha, every stored EOS variable (including temperature,
 composition and pressure), radiation energy/properties, and velocity
@@ -390,3 +398,14 @@ The regression test can be run after building ``libphantom``::
 It checks the configurable cuts, EOS 20 defaults and explicit overrides,
 full/small archive round trips, persistent IDs, and legacy dumps without an
 archive. Generated test files stay in a temporary directory.
+
+For MPI builds of ``libphantom`` with ``SETUP=radbinary``, also run::
+
+   python3 scripts/test_particle_escape_mpi.py --build build --compiler mpifort
+
+This runs with 1, 2 and 4 ranks and two OpenMP threads per rank by default.
+It checks global selection, retained-gas gravity exports, conservation,
+radiation after retirement, empty ranks, incremental retirement, full/small
+dump preservation, changing-rank restarts and exact 64-bit IDs/reason bits.
+Use ``--mpiexec``, ``--ranks`` and ``--threads`` to match the local launcher
+and available resources; ``--output`` retains the fixtures and logs.

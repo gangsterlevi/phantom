@@ -49,3 +49,13 @@ For example, on the gadi machine with 2 MPI threads and 48 openMP threads (96 cp
 
     make qscript MPI=yes NOMP=48 NMPI=2 > run.q
     qsub run.q
+
+Escaped gas
+-----------
+
+``escape_particles=T`` supports MPI with the same global-timestep,
+nonperiodic Newtonian gas restrictions as serial runs (see :doc:`infile`).
+Selection uses global centres of mass, and the frozen archive and export
+ledgers are synchronized across ranks. The archive is written once per dump;
+full-dump restarts may change the number of ranks. See :doc:`dumpfile` for
+the MPI retirement regression and the archived fields.

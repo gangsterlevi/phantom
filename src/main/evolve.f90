@@ -263,6 +263,7 @@ end subroutine evol_prestep
 !----------------------------------------------------------------
 subroutine evol_poststep(infile,logfile,evfile,dumpfile,time,t1,tcpu1,dt,dtmax,nactive,abortrun)
  use escape_dynamics, only:retire_escaping_particles
+ use mpiutils,        only:reduceall_mpi
  use dim,             only:driving,mhd
  use io,              only:id,master,iprint
  use boundary_dyn,    only:dynamic_bdy,update_boundaries
@@ -326,8 +327,8 @@ subroutine evol_poststep(infile,logfile,evfile,dumpfile,time,t1,tcpu1,dt,dtmax,n
  call increment_timer(itimer_lastdump,t2-tescape,tcpu2-tcpu_escape)
  if (nremoved > 0) then
     nactive = npart
-    ntot = int(npart,kind=8)
-    nalivetot = int(count(xyzh(4,1:npart) > 0.),kind=8)
+    ntot = reduceall_mpi('+',int(npart,kind=8))
+    nalivetot = reduceall_mpi('+',int(count(xyzh(4,1:npart)>0.),kind=8))
     dt = min(dt,dt_after_escape)
  endif
  call write_ev_files(ntot,time,dt,nskip,nskipped,nskipped_sink,at_dump_time)

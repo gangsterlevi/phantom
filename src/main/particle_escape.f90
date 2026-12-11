@@ -11,7 +11,7 @@ module particle_escape
 !
 ! :References: Lau et al. (2025), A&A 699, A274
 !
-! :Owner:
+! :Owner: Levi van den Berg
 !
 ! :Runtime parameters:
 !   - escape_center    : *centre (0=origin,1=sink COM,2=live system COM)*
@@ -19,8 +19,8 @@ module particle_escape
 !   - escape_particles : *archive escaped gas particles*
 !   - escape_unbound   : *require positive kinetic+potential energy*
 !
-! :Dependencies: dim, dump_utils, infile_utils, io, part, physcon,
-!   sortutils, units
+! :Dependencies: dim, dump_utils, infile_utils, io, mpiutils, part,
+!   physcon, sortutils, units
 !
  use part, only:maxeosvars,maxirad,maxradprop,ndivcurlv,eos_vars_label,rad_label,radprop_label,divcurlv_label
  implicit none
@@ -32,6 +32,7 @@ module particle_escape
  public :: write_options_escape,read_options_escape,set_defaults_escape
  public :: write_escape_header,read_escape_header,write_escape_arrays,read_escape_array,validate_escape_archive
  public :: capture_escape_particle,n_escape_fields,escape_labels
+ public :: sync_escape_archive,check_escape_block
  public :: ex_x,ex_h,ex_v,ex_u,ex_rho,ex_mass,ex_time,ex_poten,ex_ekin,ex_eint,ex_erad,ex_egas,ex_esink,ex_eround
  public :: ex_phi,ex_r,ex_vrad,ex_hr,ex_eos,ex_rad,ex_radprop,ex_divv,ex_mech,ex_vref,ex_ieos,ex_irecomb
 
@@ -185,6 +186,56 @@ subroutine capture_escape_particle(i,time,radius,vrad,phi_sink,egas,eround,emech
  escape_data(ex_divv:ex_divv+ndivcurlv-1,j) = real(divcurlv(:,i))
 end subroutine capture_escape_particle
 
+! Keep one identical catalogue on every task. Only newly retired records
+! are exchanged; integer IDs and reason bits never pass through real values.
+subroutine sync_escape_archive(previous)
+ use io,       only:nprocs
+ use mpiutils, only:allgather_mpi,allgatherv_mpi,get_displs_mpi
+ use sortutils,only:indexx
+ integer, intent(in) :: previous
+ integer, parameter :: idwords = storage_size(0_8)/storage_size(0)
+ integer :: counts(nprocs),displs(nprocs),local,new,i,j,offset
+ integer, allocatable :: send_ids(:),recv_ids(:),order(:)
+ real, allocatable :: send_data(:),recv_data(:)
+
+ local = n_escaped-previous
+ call allgather_mpi(local,counts)
+ new = sum(counts)
+ if (new==0) return
+ if (nprocs>1) then
+    displs = get_displs_mpi(counts)
+    allocate(send_data(n_escape_fields*local),recv_data(n_escape_fields*new))
+    if (local>0) send_data = reshape(escape_data(:,previous+1:n_escaped),[n_escape_fields*local])
+    call allgatherv_mpi(send_data,recv_data,counts*n_escape_fields,displs*n_escape_fields)
+    allocate(send_ids(2*idwords*local),recv_ids(2*idwords*new))
+    do i=1,local
+       j = previous+i
+       offset = 2*idwords*(i-1)
+       send_ids(offset+1:offset+idwords) = transfer(escape_iorig(j),[0],idwords)
+       send_ids(offset+idwords+1:offset+2*idwords) = transfer(escape_reason(j),[0],idwords)
+    enddo
+    call allgatherv_mpi(send_ids,recv_ids,counts*2*idwords,displs*2*idwords)
+    call reserve_escape_archive(previous+new)
+    n_escaped = previous+new
+    escape_data(:,previous+1:n_escaped) = reshape(recv_data,[n_escape_fields,new])
+    do i=1,new
+       j = previous+i
+       offset = 2*idwords*(i-1)
+       escape_iorig(j) = transfer(recv_ids(offset+1:offset+idwords),0_8)
+       escape_reason(j) = transfer(recv_ids(offset+idwords+1:offset+2*idwords),0_8)
+    enddo
+ endif
+ ! A retirement batch has the same order independently of domain ownership.
+ if (new>1) then
+    allocate(order(new))
+    call indexx(new,escape_iorig(previous+1:n_escaped),order)
+    escape_data(:,previous+1:n_escaped) = escape_data(:,previous+order)
+    escape_iorig(previous+1:n_escaped) = escape_iorig(previous+order)
+    escape_reason(previous+1:n_escaped) = escape_reason(previous+order)
+ endif
+end subroutine sync_escape_archive
+
+! The catalogue is replicated under MPI: these are already global exports.
 subroutine get_escape_totals(mass,momentum,angular,energy)
  real, intent(out) :: mass,momentum(3),angular(3),energy(6)
  integer :: i
@@ -242,7 +293,7 @@ end subroutine write_escape_real
 subroutine read_options_escape(db,nerr)
  use infile_utils, only:inopts,read_inopt
  use dim,          only:gr,mhd,use_apr,use_dust,ind_timesteps,isothermal,use_sinktree,periodic
- use io,           only:nprocs,error
+ use io,           only:error
  type(inopts), intent(inout) :: db(:)
  integer, intent(inout) :: nerr
 
@@ -258,8 +309,8 @@ subroutine read_options_escape(db,nerr)
  call read_inopt(escape_start_time,'escape_tstart',db,errcount=nerr,min=0.,default=escape_start_time)
  call read_inopt(escape_stop_time,'escape_tstop',db,errcount=nerr,default=escape_stop_time)
  if (escape_enabled .and. (gr .or. mhd .or. use_apr .or. use_dust .or. ind_timesteps .or. isothermal &
-                          .or. use_sinktree .or. periodic .or. nprocs /= 1)) then
-    call error('escape','escape archive requires nonperiodic, Newtonian, single-process, global-step gas without APR/MHD/dust')
+                          .or. use_sinktree .or. periodic)) then
+    call error('escape','escape archive requires nonperiodic, Newtonian, global-step gas without APR/MHD/dust')
     nerr = nerr+1
  endif
  if (escape_stop_time >= 0. .and. escape_stop_time < escape_start_time) then
@@ -285,7 +336,7 @@ end subroutine write_escape_header
 
 subroutine read_escape_header(hdr,ierr)
  use dump_utils, only:dump_h,extract
- use io,         only:nprocs,error
+ use io,         only:error
  type(dump_h), intent(in) :: hdr
  integer, intent(out) :: ierr
  integer :: number,version,ierr1
@@ -296,7 +347,7 @@ subroutine read_escape_header(hdr,ierr)
  call extract('escape_lastcheck',last,hdr,ierr1,default=-1.)
  call reset_escape_archive()
  ierr = 0
- if (number < 0 .or. version /= 1 .or. (number > 0 .and. nprocs /= 1)) then
+ if (number < 0 .or. version /= 1) then
     call error('escape','unsupported or invalid escaped-particle archive in dump')
     ierr = 1
     return
@@ -309,6 +360,22 @@ subroutine read_escape_header(hdr,ierr)
     got_escape_fields = .false.
  endif
 end subroutine read_escape_header
+
+! MPI dumps have a hydro block per writer, but exactly one global archive.
+subroutine check_escape_block(number,blocks_seen,ierr)
+ use io, only:error
+ integer(kind=8), intent(in) :: number
+ integer, intent(inout) :: blocks_seen
+ integer, intent(out) :: ierr
+
+ ierr = 0
+ if (n_escaped<=0 .or. number==0) return
+ blocks_seen = blocks_seen+1
+ if (number/=int(n_escaped,kind=8) .or. blocks_seen>1) then
+    call error('escape','escaped archive count differs from header or is repeated')
+    ierr = 1
+ endif
+end subroutine check_escape_block
 
 subroutine write_escape_arrays(k,ipass,iunit,nums,ierr)
  use dump_utils, only:write_array
@@ -342,6 +409,17 @@ subroutine read_escape_array(k,iunit,tag,match,ierr)
 end subroutine read_escape_array
 
 subroutine validate_escape_archive(ierr,check_live)
+ use mpiutils, only:reduceall_mpi
+ integer, intent(out) :: ierr
+ logical, intent(in), optional :: check_live
+
+ call validate_escape_archive_local(ierr,check_live)
+ ! A duplicate live ID may occur on only one task. Every reader must reject
+ ! the restart before any task proceeds to later MPI collectives.
+ ierr = int(reduceall_mpi('max',ierr))
+end subroutine validate_escape_archive
+
+subroutine validate_escape_archive_local(ierr,check_live)
  use part, only:norig,iorig,npart
  use io,   only:error
  use sortutils, only:indexx
@@ -383,6 +461,6 @@ subroutine validate_escape_archive(ierr,check_live)
     endif
  enddo
  norig = max(norig,maxval(escape_iorig(1:n_escaped)))
-end subroutine validate_escape_archive
+end subroutine validate_escape_archive_local
 
 end module particle_escape

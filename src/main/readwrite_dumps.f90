@@ -305,7 +305,7 @@ subroutine write_fulldump(t,dumpfile,ntotal,iorder,sphNG)
        endif
     enddo
 
-    if (n_escaped > 0) then
+    if (n_escaped>0 .and. id==master) then
        ilen(3) = int(n_escaped,kind=8)
        do k=1,ndatatypes
           call write_escape_arrays(k,ipass,idump,nums,nerr)
@@ -469,7 +469,7 @@ subroutine write_smalldump(t,dumpfile)
        call write_array(2,xyzmh_ptmass,xyzmh_ptmass_label,nsinkproperties,nptmass,&
                           i_real,ipass,idump,nums,ierr,singleprec=.true.)
     endif
-    if (n_escaped > 0) then
+    if (n_escaped>0 .and. id==master) then
        ilen(3) = int(n_escaped,kind=8)
        do k=1,ndatatypes
           call write_escape_arrays(k,ipass,idump,nums,ierr)
@@ -502,7 +502,7 @@ end subroutine write_smalldump
 !+
 !-------------------------------------------------------------------
 subroutine read_dump(dumpfile,tfile,hfactfile,idisk1,iprint,id,nprocs,ierr,headeronly,dustydisc)
- use particle_escape, only:read_escape_header,validate_escape_archive,n_escaped
+ use particle_escape, only:read_escape_header,validate_escape_archive,check_escape_block
  use memory,   only:allocate_memory
  use dim,      only:maxp,maxvxyzu,gravity,mhd,maxp_alloc,inject_parts,mpi,use_apr
  use io,       only:real4,master,iverbose,error,warning ! do not allow calls to fatal in this routine
@@ -524,7 +524,7 @@ subroutine read_dump(dumpfile,tfile,hfactfile,idisk1,iprint,id,nprocs,ierr,heade
  logical,          intent(in), optional :: dustydisc
 
  integer               :: number
- integer               :: iblock,nblocks,i1,i2,noffset,npartread,narraylengths
+ integer               :: iblock,nblocks,i1,i2,noffset,npartread,narraylengths,archive_blocks
  integer(kind=8)       :: ilen(4)
  integer               :: nums(ndatatypes,4)
  integer(kind=8)       :: nparttot,nhydrothisblock,npartoftypetot(maxtypes),npartoftypetotact(maxtypes)
@@ -634,6 +634,7 @@ subroutine read_dump(dumpfile,tfile,hfactfile,idisk1,iprint,id,nprocs,ierr,heade
  npart = 0
  i2 = 0
 
+ archive_blocks = 0
  overblocks: do iblock=1,nblocks
     nums = 0
     call read_block_header(narraylengths,ilen,nums,idisk1,ierr)
@@ -652,12 +653,9 @@ subroutine read_dump(dumpfile,tfile,hfactfile,idisk1,iprint,id,nprocs,ierr,heade
     if (present(headeronly)) then
        if (headeronly) return
     endif
-    if (narraylengths >= 3 .and. n_escaped > 0) then
-       if (int(ilen(3)) /= n_escaped) then
-          call error('read_dump','escaped archive count differs from block header')
-          ierr = 11
-          return
-       endif
+    if (narraylengths>=3) then
+       call check_escape_block(ilen(3),archive_blocks,ierr)
+       if (ierr/=0) return
     endif
     !
     !--allocate main arrays
@@ -688,7 +686,7 @@ subroutine read_dump(dumpfile,tfile,hfactfile,idisk1,iprint,id,nprocs,ierr,heade
     i2 = i1 + (npartread - 1)
     npart = npart + npartread
 
-    if (npartread <= 0 .and. nptmass <= 0) then
+    if (npartread<=0 .and. nptmass<=0 .and. (narraylengths<3 .or. ilen(3)==0)) then
        call skipblock(idisk1,nums(:,1),nums(:,2),nums(:,3),nums(:,4),tagged,ierr)
        if (ierr /= 0) then
           print*,' error skipping block'
@@ -788,7 +786,7 @@ end subroutine check_npartoftype
 !+
 !-------------------------------------------------------------------
 subroutine read_smalldump(dumpfile,tfile,hfactfile,idisk1,iprint,id,nprocs,ierr,headeronly,dustydisc)
- use particle_escape, only:read_escape_header,validate_escape_archive,n_escaped
+ use particle_escape, only:read_escape_header,validate_escape_archive,check_escape_block
  use memory,   only:allocate_memory
  use dim,      only:maxvxyzu,mhd,maxphase,maxp
  use io,       only:real4,master,iverbose,error,warning ! do not allow calls to fatal in this routine
@@ -806,7 +804,7 @@ subroutine read_smalldump(dumpfile,tfile,hfactfile,idisk1,iprint,id,nprocs,ierr,
  logical,          intent(in), optional :: dustydisc
 
  integer               :: number
- integer               :: iblock,nblocks,i1,i2,noffset,npartread,narraylengths
+ integer               :: iblock,nblocks,i1,i2,noffset,npartread,narraylengths,archive_blocks
  integer(kind=8)       :: ilen(4)
  integer               :: nums(ndatatypes,4)
  integer(kind=8)       :: nparttot,nhydrothisblock,npartoftypetot(maxtypes),npartoftypetotact(maxtypes)
@@ -915,6 +913,7 @@ subroutine read_smalldump(dumpfile,tfile,hfactfile,idisk1,iprint,id,nprocs,ierr,
  i2 = 0
  nums = 0
 
+ archive_blocks = 0
  overblocks: do iblock=1,nblocks
     nums = 0
     call read_block_header(narraylengths,ilen,nums,idisk1,ierr)
@@ -933,12 +932,9 @@ subroutine read_smalldump(dumpfile,tfile,hfactfile,idisk1,iprint,id,nprocs,ierr,
     if (present(headeronly)) then
        if (headeronly) return
     endif
-    if (narraylengths >= 3 .and. n_escaped > 0) then
-       if (int(ilen(3)) /= n_escaped) then
-          call error('read_smalldump','escaped archive count differs from block header')
-          ierr = 11
-          return
-       endif
+    if (narraylengths>=3) then
+       call check_escape_block(ilen(3),archive_blocks,ierr)
+       if (ierr/=0) return
     endif
     !
     !--determine whether or not to read this particular block
@@ -959,7 +955,7 @@ subroutine read_smalldump(dumpfile,tfile,hfactfile,idisk1,iprint,id,nprocs,ierr,
        ierr = 1
        return
     endif
-    if (npartread <= 0 .and. nptmass <= 0) then
+    if (npartread<=0 .and. nptmass<=0 .and. (narraylengths<3 .or. ilen(3)==0)) then
        call skipblock(idisk1,nums(:,1),nums(:,2),nums(:,3),nums(:,4),tagged,ierr)
        if (ierr /= 0) then
           print*,' error skipping block'

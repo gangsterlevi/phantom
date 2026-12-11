@@ -12,7 +12,7 @@ program test_particle_escape
 !
 ! :References: None
 !
-! :Owner:
+! :Owner: Levi van den Berg
 !
 ! :Usage: test_particle_escape [inputfile]
 !
@@ -22,7 +22,7 @@ program test_particle_escape
 !
  use initial, only:initialise,startrun,finalise
  use io, only:id,nprocs,iprint,idisk1,set_io_unit_numbers
- use mpiutils, only:init_mpi,finalise_mpi
+ use mpiutils, only:init_mpi,finalise_mpi,reduceall_mpi,barrier_mpi
  use memory, only:allocate_memory
  use part, only:init_part,npart,npartoftype,igas,massoftype,xyzh,vxyzu,rho,poten,iorig,norig,&
                 eos_vars,iX,iZ,itemp,rad,radprop,divcurlv,alphaind,nptmass,xyzmh_ptmass,vxyz_ptmass,do_radiation,gravity
@@ -54,18 +54,19 @@ program test_particle_escape
     call compute_energies(time)
     e_before = etot_accounted
     m_before = mtot_accounted
-    initial_count = npart+n_escaped
+    initial_count = int(reduceall_mpi('+',npart))+n_escaped
     escape_enabled = .true.
     escape_last_check = -1.
     call retire_escaping_particles(time,dt_limit,nremoved)
     if (nremoved <= 0) error stop 'FAIL: real restart selected no escaped particles'
-    if (npart+n_escaped /= initial_count) error stop 'FAIL: lost particle records'
+    if (reduceall_mpi('+',npart)+n_escaped /= initial_count) error stop 'FAIL: lost particle records'
     call compute_energies(time)
     e_after = etot_accounted
     if (abs(mtot_accounted-m_before) > 100*epsilon(1.)*m_before) error stop 'FAIL: escaped mass not conserved'
     call get_escape_totals(mass,momentum,angular,energy)
     print *, 'ESCAPE_REAL',nremoved,npart,n_escaped,e_before,e_after,energy(6)
     call write_fulldump(time,'escaped_00000')
+    call barrier_mpi()
     allocate(expected(n_escape_fields,n_escaped),ids(n_escaped))
     expected = escape_data(:,1:n_escaped)
     ids = escape_iorig(1:n_escaped)

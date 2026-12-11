@@ -12,13 +12,13 @@ module escape_dynamics
 !
 ! :References: Lau et al. (2025), A&A 699, A274; Price & Monaghan (2007)
 !
-! :Owner:
+! :Owner: Levi van den Berg
 !
 ! :Runtime parameters: None
 !
 ! :Dependencies: deriv, energies, eos, eos_gasradrec, injection, io,
-!   kernel, options, part, particle_escape, ptmass, substepping, timestep,
-!   units
+!   kernel, mpiutils, options, part, particle_escape, ptmass, substepping,
+!   timestep, units
 !
  implicit none
  private
@@ -54,15 +54,17 @@ subroutine retire_escaping_particles(time,dt_limit,nremoved)
  use deriv,    only:get_derivs_global
  use substepping,only:get_force
  use timestep,only:dtextforce
- use io,       only:fatal,iprint
+ use io,       only:fatal,iprint,id,master
+ use mpiutils, only:reduceall_mpi
  use units,    only:unit_energ
  real, intent(in) :: time
  real, intent(out) :: dt_limit
  integer, intent(out) :: nremoved
- integer :: i,j,s,first,old_count,force_count
+ integer :: i,j,s,first,old_count,force_count,nselected
  real :: center(3),vcenter(3),xcom(3),vcom(3),smass,gmass,mtotal,pmass,rvec(3),r,vrad,ekin,phi,psink
  real :: fx,fy,fz,egas,dx(3),distance,before,after,exports,oldexports,momentum(3),angular(3),e(6),mass
- real, allocatable :: radii(:),vrads(:),phis(:),mechanical(:)
+ real :: gas_com(7)
+ real, allocatable :: radii(:),vrads(:),phis(:),mechanical(:),retained_gravity(:)
  integer, allocatable :: selected_ids(:)
  logical, allocatable :: selected(:)
 
@@ -76,7 +78,8 @@ subroutine retire_escaping_particles(time,dt_limit,nremoved)
  escape_last_check = time
  if (iexternalforce /= 0 .or. rkill > 0.) &
     call fatal('escape','escape archive requires iexternalforce=0 and rkill<=0; radius deletion bypasses the archive')
- if (any(npartoftype(2:) > 0)) call fatal('escape','escape archive currently supports a single gas type')
+ if (reduceall_mpi('max',merge(1,0,any(npartoftype(2:)>0)))>0) &
+    call fatal('escape','escape archive currently supports a single gas type')
 
  pmass = massoftype(igas)
  center = 0.
@@ -97,6 +100,11 @@ subroutine retire_escaping_particles(time,dt_limit,nremoved)
     xcom = xcom+pmass*xyzh(1:3,i)
     vcom = vcom+pmass*vxyzu(1:3,i)
  enddo
+ ! Sink state is replicated; reduce only the gas contributions.
+ gas_com = reduceall_mpi('+',[gmass,xcom,vcom])
+ gmass = gas_com(1)
+ xcom = gas_com(2:4)
+ vcom = gas_com(5:7)
  mtotal = smass+gmass
  if (mtotal <= 0.) return
  xcom = (xcom+center)/mtotal
@@ -116,6 +124,7 @@ subroutine retire_escaping_particles(time,dt_limit,nremoved)
 
  allocate(selected(npart),selected_ids(npart),radii(npart),vrads(npart),phis(npart),mechanical(npart))
  selected = .false.
+ nselected = 0
  do i=1,npart
     if (isdead_or_accreted(xyzh(4,i))) cycle
     rvec = xyzh(1:3,i)-center
@@ -130,16 +139,17 @@ subroutine retire_escaping_particles(time,dt_limit,nremoved)
     phi = psink
     if (gravity) phi = phi+2*real(poten(i))/pmass
     if (.not.escape_selected(r,rho(i),xyzh(4,i),ekin,phi,vrad)) cycle
-    nremoved = nremoved+1
-    selected_ids(nremoved) = i
+    nselected = nselected+1
+    selected_ids(nselected) = i
     selected(i) = .true.
-    radii(nremoved) = r
-    vrads(nremoved) = vrad
-    phis(nremoved) = psink
-    mechanical(nremoved) = ekin+phi
+    radii(nselected) = r
+    vrads(nselected) = vrad
+    phis(nselected) = psink
+    mechanical(nselected) = ekin+phi
  enddo
+ nremoved = int(reduceall_mpi('+',nselected))
  if (nremoved == 0) return
- if (nremoved >= count(xyzh(4,1:npart) > 0.)) &
+ if (nremoved >= reduceall_mpi('+',count(xyzh(4,1:npart)>0.))) &
     call fatal('escape','criteria select every live gas particle; tighten the escape cuts')
 
  call compute_energies(time)
@@ -147,26 +157,34 @@ subroutine retire_escaping_particles(time,dt_limit,nremoved)
  call get_escape_totals(mass,momentum,angular,e)
  oldexports = sum(e(1:5))
  old_count = n_escaped
- call reserve_escape_archive(n_escaped+nremoved)
- do s=1,nremoved
+ call reserve_escape_archive(n_escaped+nselected)
+ do s=1,nselected
     i = selected_ids(s)
     egas = 0.
-    if (gravity) then
-       ! poten(i) contains half the potential softened with h_i (PM07).
-       ! Add the other half of each interaction with RETAINED gas, softened
-       ! with h_j. Removed-removed interactions are already counted once by
-       ! summing their stored poten values. Sink interactions have no 1/2.
-       egas = real(poten(i))
-       do j=1,npart
-          if (selected(j) .or. isdead_or_accreted(xyzh(4,j))) cycle
-          dx = xyzh(1:3,i)-xyzh(1:3,j)
-          distance = sqrt(dot_product(dx,dx))
-          egas = egas+0.5*pmass*pmass*target_softened_potential(distance,xyzh(4,j))
-       enddo
-    endif
+    if (gravity) egas = real(poten(i))
     call capture_escape_particle(i,time,radii(s),vrads(s),phis(s),egas,0.,mechanical(s),vcom,ieos,irecomb)
  enddo
- do s=1,nremoved
+ call sync_escape_archive(old_count)
+ if (gravity) then
+    ! poten(i) contains half the potential softened with h_i (PM07).
+    ! Complete the retained half using every task's retained gas. The new
+    ! catalogue provides the removed positions without gathering live gas.
+    ! Removed-removed interactions are already counted once by stored poten.
+    allocate(retained_gravity(nremoved))
+    retained_gravity = 0.
+    do s=1,nremoved
+       do j=1,npart
+          if (selected(j) .or. isdead_or_accreted(xyzh(4,j))) cycle
+          dx = escape_data(ex_x:ex_x+2,old_count+s)-xyzh(1:3,j)
+          distance = sqrt(dot_product(dx,dx))
+          retained_gravity(s) = retained_gravity(s) &
+                              +0.5*pmass*escape_data(ex_mass,old_count+s)*target_softened_potential(distance,xyzh(4,j))
+       enddo
+    enddo
+    retained_gravity = reduceall_mpi('+',retained_gravity)
+    escape_data(ex_egas,old_count+1:n_escaped) = escape_data(ex_egas,old_count+1:n_escaped)+retained_gravity
+ endif
+ do s=1,nselected
     call kill_particle(selected_ids(s),npartoftype)
  enddo
  call shuffle_part(npart)
@@ -187,9 +205,11 @@ subroutine retire_escaping_particles(time,dt_limit,nremoved)
  ! Persist it separately so a numerically induced jump is never hidden.
  first = old_count+1
  escape_data(ex_eround,first) = before-after-exports
- write(iprint,'(a,i0,a,i0,a,es12.4)') ' Escaped archive: retired ',nremoved,' gas particles; total ',&
-                                  n_escaped,'; exported energy [erg] = ',exports*unit_energ
- write(iprint,'(a,es12.4)') ' Escape h/tree rebuild adjustment [erg] = ',(before-after-exports)*unit_energ
+ if (id==master) then
+    write(iprint,'(a,i0,a,i0,a,es12.4)') ' Escaped archive: retired ',nremoved,' gas particles; total ',&
+                                     n_escaped,'; exported energy [erg] = ',exports*unit_energ
+    write(iprint,'(a,es12.4)') ' Escape h/tree rebuild adjustment [erg] = ',(before-after-exports)*unit_energ
+ endif
 end subroutine retire_escaping_particles
 
 end module escape_dynamics
