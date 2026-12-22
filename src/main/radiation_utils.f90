@@ -13,15 +13,17 @@ module radiation_utils
 ! :Owner: Daniel Price
 !
 ! :Runtime parameters:
-!   - X                  : *hydrogen mass fraction for MESA opacity table*
-!   - Z                  : *metallicity for MESA opacity table*
-!   - cv_type            : *temperature conversion (0=constant,1=MESA,20=gas+rec)*
-!   - flux_limiter       : *limit radiation flux*
-!   - implicit_radiation : *use implicit integration (Whitehouse, Bate & Monaghan 2005)*
-!   - iopacity_type      : *opacity method (0=inf,1=mesa,2=constant,-1=preserve)*
-!   - itsmax_rad         : *max number of iterations for radiation implicit solve*
-!   - kappa_cgs          : *constant opacity value in cm2/g*
-!   - tol_rad            : *tolerance on backwards Euler implicit solve of dxi/dt*
+!   - X                         : *hydrogen mass fraction for MESA opacity table*
+!   - Z                         : *metallicity for MESA opacity table*
+!   - cv_type                   : *temperature conversion (0=constant,1=MESA,20=gas+rec)*
+!   - flux_limiter              : *limit radiation flux*
+!   - implicit_radiation        : *use implicit integration (Whitehouse, Bate & Monaghan 2005)*
+!   - iopacity_type             : *opacity method (0=inf,1=mesa,2=constant,-1=preserve)*
+!   - itsmax_rad                : *max number of iterations for radiation implicit solve*
+!   - kappa_cgs                 : *constant opacity value in cm2/g*
+!   - radiation_diagnostics     : *report accepted implicit energy budgets in code units*
+!   - radiation_work_from_force : *pair radiation work with scalar SPH force*
+!   - tol_rad                   : *tolerance on backwards Euler implicit solve of dxi/dt*
 !
 ! :Dependencies: dim, eos, infile_utils, io, mesa_microphysics, part,
 !   physcon, units
@@ -42,6 +44,8 @@ module radiation_utils
  ! options for the input file, with default values
  real, public       :: tol_rad = 1.e-6
  integer, public    :: itsmax_rad = 250
+ logical, public    :: radiation_work_from_force = .true.
+ logical, public    :: radiation_diagnostics = .false.
  integer, public    :: cv_type = 0
  real, public       :: kappa_cgs = 0.3
 
@@ -76,6 +80,8 @@ subroutine set_defaults_radiation()
  cv_type = 0
  tol_rad = 1.e-6
  itsmax_rad = 250
+ radiation_work_from_force = .true.
+ radiation_diagnostics = .false.
  ! radiation
  if (do_radiation) then
     exchange_radiation_energy = .true.
@@ -133,6 +139,8 @@ subroutine write_options_radiation(iunit)
  if (implicit_radiation) then
     call write_inopt(tol_rad,'tol_rad','tolerance on backwards Euler implicit solve of dxi/dt',iunit)
     call write_inopt(itsmax_rad,'itsmax_rad','max number of iterations for radiation implicit solve',iunit)
+    call write_inopt(radiation_work_from_force,'radiation_work_from_force','pair radiation work with scalar SPH force',iunit)
+    call write_inopt(radiation_diagnostics,'radiation_diagnostics','report accepted implicit energy budgets in code units',iunit)
     call write_inopt(cv_type,'cv_type','temperature conversion (0=constant,1=MESA,20=gas+rec)',iunit)
  endif
 
@@ -159,6 +167,8 @@ subroutine read_options_radiation(db,nerr)
     call read_inopt(cv_type,'cv_type',db,errcount=nerr,min=0,max=20,default=cv_type)
     call read_inopt(tol_rad,'tol_rad',db,errcount=nerr,min=epsilon(tol_rad),default=tol_rad)
     call read_inopt(itsmax_rad,'itsmax_rad',db,errcount=nerr,min=1,default=itsmax_rad)
+    call read_inopt(radiation_work_from_force,'radiation_work_from_force',db,errcount=nerr,default=radiation_work_from_force)
+    call read_inopt(radiation_diagnostics,'radiation_diagnostics',db,errcount=nerr,default=radiation_diagnostics)
  endif
 
  radiation_options_read = .true.

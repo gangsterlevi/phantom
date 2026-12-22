@@ -22,7 +22,7 @@ module particle_escape
 ! :Dependencies: dim, dump_utils, infile_utils, io, mpiutils, part,
 !   physcon, sortutils, units
 !
- use part, only:maxeosvars,maxirad,maxradprop,ndivcurlv,eos_vars_label,rad_label,radprop_label,divcurlv_label
+ use part, only:maxeosvars,maxirad,maxradprop,iradwork,ndivcurlv,eos_vars_label,rad_label,radprop_label,divcurlv_label
  implicit none
  private
  public :: escape_enabled,escape_center,escape_check_dt,escape_start_time,escape_stop_time
@@ -435,6 +435,12 @@ subroutine validate_escape_archive_local(ierr,check_live)
  if (present(check_live)) live = check_live
  ierr = 0
  if (n_escaped <= 0) return
+ ! The force-derived work rate is a disposable derivative, absent from older
+ ! archives. It carries no frozen energy and is never evolved after escape.
+ if (.not.got_escape_fields(ex_radprop+iradwork-1)) then
+    escape_data(ex_radprop+iradwork-1,1:n_escaped) = 0.
+    got_escape_fields(ex_radprop+iradwork-1) = .true.
+ endif
  if (.not.got_escape_ids .or. .not.got_escape_reason .or. .not.all(got_escape_fields)) then
     call error('escape','incomplete escaped-particle archive; refusing to lose restart data')
     ierr = 1

@@ -314,9 +314,10 @@ module part
                        iedd   = 10, &
                        icv    = 11, &
                        itlastrad = 12, & ! time of the last implicit radiation update
-                       maxradprop = 12
+                       iradwork = 13, & ! radiation pressure work from the force loop (dxi/dt)
+                       maxradprop = 13
  character(len=*), parameter :: radprop_label(maxradprop) = &
-    (/'radFx ','radFy ','radFz ','kappa ','thick ','numph ','vorcl ','radP  ','lambda','edd   ','cv    ','tlast '/)
+    (/'radFx ','radFy ','radFz ','kappa ','thick ','numph ','vorcl ','radP  ','lambda','edd   ','cv    ','tlast ','rwork '/)
 !
 !--lightcurves, store du/dt for each particle
 !
@@ -407,10 +408,10 @@ module part
 !
 !--size of the buffer required for transferring particle
 !  information between MPI threads: an upper bound on the values packed by
-!  fill_sendbuf, i.e. 142 for all optional fields that do not depend on the
+!  fill_sendbuf, i.e. 143 for all optional fields that do not depend on the
 !  number of dust species, plus the dust arrays and the chemical abundances
 !
- integer, parameter :: ipartbufsize = 142 + 6*maxdustsmall + 2*maxdusttypes &
+ integer, parameter :: ipartbufsize = 143 + 6*maxdustsmall + 2*maxdusttypes &
                                     + max(nabundances,krome_nmols)
 
  real            :: hfact,Bextx,Bexty,Bextz,tolh

@@ -88,91 +88,117 @@ Hence in this case **you need to set both the gas and radiation internal energie
 the setup of the simulation**, or when injecting particles.
 
 For ordinary gas-radiation transport without the diffuse ISM dust model,
-use ``cv_type=20`` with ``ieos=20`` and ``implicit_radiation=T``. The local energy equations are solved in gas
-temperature using the full recombination EOS at each trial temperature.
-A safeguarded Newton iteration retains the existing diffusion and pressure-work
-terms, with opacity and the flux limiter refreshed by the outer iteration.
-Gas and radiation temperatures remain independent; recombination energy is
-already included in the gas internal energy.
+use ``cv_type=20`` with ``ieos=20`` and ``implicit_radiation=T``. The gas
+reservoir includes recombination energy; radiation energy and temperature
+remain independent. The fast Whitehouse quartic iteration is used for all
+``cv_type`` values. It refreshes the effective conversion ``cv=u/T`` and
+opacity, uses fixed half radiation corrections, and masks particles whose
+local energy updates fall below ``tol_rad``. There is no temperature-Newton
+solve, repeated full-particle convergence verification, or automatic subcycling.
+Remove the superseded ``max_substeps_rad`` setting from existing input files.
 
-This EOS path revisits every particle being evolved on each outer sweep and
-checks the energy balance and a scaled thermal-equation residual as well as
-changes in the energies. Fixed half radiation corrections are retained.
-An unfinished EOS-coupled solve stops the run before its energies are stored.
-The existing quartic update is retained for other ``cv_type`` values.
+This restores the earlier convergence behaviour, including accepting the
+last iterate with a warning if ``itsmax_rad`` is reached. In particular,
+small local updates do not certify the full nonlinear recombination equations
+or a small global energy defect. Use the optional budget below to measure
+the returned state rather than inferring conservation from iteration counts.
 
-The focused regression can be run after building ``libphantom`` using::
+Matching radiation pressure force and work
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+With ``radiation_work_from_force=T`` (the default), implicit radiation work
+uses the scalar pressure already present in the SPH momentum equation,
+:math:`P_{{\rm rad},i}=\rho_i\xi_i/3`. The force loop stores
+
+.. math::
+
+   w_i = \frac{P_{{\rm rad},i}}{\rho_i^2}
+         \sum_j m_j(\boldsymbol v_i-\boldsymbol v_j)\cdot
+         \nabla_i W_{ij}(h_i)/\Omega_i.
+
+The radiation equation receives this specific work rate once, as a frozen
+source over the next implicit interval. The legacy Eddington-tensor work
+term is removed in this mode. Material heating in ``luminosity`` is unchanged;
+no radiation work is added to it or to an explicit radiation kick. Compression
+heats radiation and expansion cools it, including when the radiation gradient
+vanishes. The work uses the actual force-loop density derivative in full
+precision, rather than the separately corrected velocity-gradient tensor.
+
+For a closed, simultaneously evaluated particle set, this work satisfies
+
+.. math::
+
+   \sum_i m_i w_i =
+   -\sum_i m_i\boldsymbol v_i\cdot\boldsymbol a_i^{\rm rad}.
+
+The pressure force itself is unchanged, including its central pair symmetry.
+This identity fixes spatial force/work consistency. Finite-step errors from
+mechanical source timing, legacy nonlinear convergence and gravity remain.
+The source is frozen, like material mechanical heating: it is not a claim of
+an exactly conservative coupled time integrator. Expansion imposes the
+pressure-work timescale limit :math:`\Delta t\leq0.5\xi_i/|w_i|` when
+:math:`w_i<0` and :math:`\xi_i>0`; this introduces no explicit diffusion limit.
+
+Set ``radiation_work_from_force=F`` only for controlled comparison with the
+older tensor prescription :math:`-\xi\boldsymbol f:\nabla\boldsymbol v`.
+The diffusion stencil, flux limiter, opacity prescription and matter-radiation
+exchange terms are unchanged by the work switch. FLD remains an approximate
+transport closure in optically thin regions; scalar pressure force/work
+matching does not implement an anisotropic radiation momentum equation.
+
+A new derived dump field, ``rwork``, stores this work rate. It follows particle
+sorting and MPI migration with the other radiation properties. Older dumps
+and escaped-particle archives remain readable: missing archived ``rwork``
+defaults to zero, and the initial force calculation refreshes live values.
+Rebuild from clean objects because the radiation-property layout has changed.
+
+Diagnosing energy conservation
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+``radiation_diagnostics=T`` writes one ``radiation_budget:`` line per
+completed interval, including warned, capped solves, independently of
+``iverbose``. It reports time, timestep, substep count (always one), change
+in gas plus radiation energy, material work, diffusion, radiation work, signed
+equation residual, sum of absolute particle residuals, and an energy normalizer.
+All energies are in code units. The final diffusion coefficients are freshly
+recomputed on copies for every evolved particle; legacy masks cannot hide
+stale-coefficient residuals. No energy correction is applied. This optional
+extra traversal is skipped when the default ``radiation_diagnostics=F`` is used.
+
+For a particle define
+
+.. math::
+
+   r_i = m_i\left[(u_i+\xi_i)^{n+1}-(u_i+\xi_i)^n\right]
+         - W_{{\rm gas},i}-D_i-W_{{\rm rad},i}.
+
+The signed residual is :math:`R=\sum_i r_i`, and
+:math:`B=\sum_i |r_i|` bounds its magnitude without cancellation between
+particles. The normalizer sums the larger starting/final reservoir magnitude
+for each evolved particle. MPI sums are reduced over all ranks and only the
+master prints the result.
+
+For matching stdout and native energy output, run::
+
+    python3 scripts/audit_radiation_energy.py phantom_sim_JOB.out simNN.ev
+
+The statistic :math:`\chi=B/|\Delta E_{\rm accounted}|`, accumulated over
+the same interval as the energy measurements, measures how much of the
+observed change could directly come from imperfectly solving these thermal
+equations. A small :math:`\chi` rules out a large direct algebraic loss in
+this operator. It does not bound divergence between nonlinear trajectories,
+or establish that work timing or the gravitational potential is conservative.
+Native ``.ev`` rounding limits very short comparisons.
+
+Diffusion must be accounted for before interpreting a change as numerical
+loss: a boundary or an individually updated active set can have a nonzero
+net diffusion contribution. Gas-radiation exchange cancels between the two
+reservoirs. Pressure work timing and gravity remain separate parts of the
+total energy budget.
+
+After building ``libphantom``, run the focused native checks with::
 
     python3 scripts/test_recombination_radiation.py
 
-It checks isolated exchange against an independent temperature solution,
-particle composition, spatial transport, prescribed work, zero radiation
-with exchange disabled, and rejection of unfinished EOS-coupled steps.
-
-As a first step, you can reproduce the gas + radiation equation of state above
-by assuming an infinite opacity, by setting the appropriate flag in the input file::
-
-    iopacity_type = 0       ! opacity method (0=inf,1=mesa,2=constant,-1=preserve)
-
-More generally, one can set the opacity as a function of density and temperature from 
-the MESA tables (iopacity_type=1) which then allows radiation to diffuse. 
-Ionization/recombination is included in these tables, but at the moment not 
-molecular hydrogen formation.
-
-For modelling stars other than those powered by contraction, including the 
-leakage of radiation in this way requires you to supply a heating source, otherwise 
-the star will just steadily cool. For red giants with a sink particle core a simple procedure
-is to supply a constant luminosity input from the core (:doc:`sink heating <sinks>`). This is experimental.
-Another option would be to include a nuclear burning network (please somebody contribute this).
-
-
-Polytropic radiative cooling approximation
--------------------------------------------
-This is an alternative to computationally expensive radiative transfer in regimes where radiative cooling is 
-important. This method estimates the optical depth for each particle and its equilibrium temperature. From 
-these the new temperature and internal energy is updated at each timestep. The method implemented here is 
-the "modified Lombardi" method of `Young et al. (2024) <https://ui.adsabs.harvard.edu/abs/2024MNRAS.531.1746Y>`__,
- which was based on Stamatellos et al. (2007) and Lombardi et al. (2015). This method is designed for 
- self-gravitating discs around a central star. Stellar heating is included from the most massive sink particle.
- 
-Use icooling = 9 and ieos = 23 to use the tabulated equation of state which has the opacity tables required
-for the cooling calculation. The additional parameters are::
-
-	EOS_file =  myeos.dat   ! File containing tabulated EOS values
-	Lstar =       0.440    ! Luminosity of host star for calculating Tmin (Lsun)
-	Tfloor =       5.000    ! temperature floor (K); on if > 0
-	
-	
-N.B. This version does not currently include radiation from more than one sink particle. This version does not 
-couple with flux-limited diffusion at the moment.
-
-
-Irradiation from stars with phantom + MCFOST
----------------------------------------------
-In regimes where the radiation diffusion time is relatively short, anything not inside stars
-or where temperatures are set by external irradiation, a better approach is to use
-the :doc:`coupled version of phantom and MCFOST </external-utilities/mcfost>`. 
-
-In this procedure we call MCFOST at discrete intervals (set by the dtmax parameter in the .in file)
-which emits and propagates photons until radiative equilibrium is reached. This is a 
-good approximation if the time to reach radiative equilibrium is shorter than the time interval
-between calls to MCFOST, which is true for example in most protoplanetary discs.
-
-One can also include PdV work and shock heating contributions in the calculation of
-radiative equilibrium, so this allows for shock heating from the gas as well as heating
-from central stars. The (dust) temperature we receive back from MCFOST is then simply used
-as the gas temperature, and is kept fixed on particles between calls to MCFOST.
-
-MCFOST by default assumes the only source of opacity is dust, and if dust is not used in
-the simulation will assume that dust is 1% of the gas in order to compute opacities. If the
-simulation includes dust species (with :doc:`DUST=yes </user-guide/config>`) or dust formation (with :doc:`NUCLEATION=yes </user-guide/config>`) then
-opacities will be computed from the dust information in the simulation. See :doc:`Using Phantom with MCFOST </external-utilities/mcfost>`
-
-Using MCFOST for gas radiative transfer, using the atomic line transfer capabilities outlined
-by `Tessore et al. (2021) <https://ui.adsabs.harvard.edu/abs/2021A&A...647A..27T>`__ is also possible but more experimental.
-
-See also
---------
-
-- :doc:`Equations of state available in Phantom <eos>`
-- :doc:`MCFOST </external-utilities/mcfost>`
+These assert force/work cancellation, zero net radiation force and torque,
+single application of radiation work, and ideal-gas transport. The thermal
+recombination grid records legacy EOS errors as measurements; it does not
+certify those cases against the removed temperature-Newton solver's criteria.

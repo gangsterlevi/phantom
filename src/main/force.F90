@@ -2735,6 +2735,7 @@ subroutine finish_cell_and_store_results(icall,cell,fxyzu,xyzh,vxyzu,poten,dt,dv
                                          ndustres,dustresfacmax,dustresfacmean,&
                                          rad,drad,radprop,dtrad)
 
+ use radiation_utils, only:radiation_work_from_force
  use io,             only:fatal,warning
  use dim,            only:mhd,mhd_nonideal,track_lum,use_dust,maxdvdx,use_dustgrowth,gr,use_krome,driving,isothermal,&
                           store_dust_temperature,do_nucleation,update_muGamma,h2chemistry,use_apr,use_sinktree,gravity,&
@@ -2742,7 +2743,7 @@ subroutine finish_cell_and_store_results(icall,cell,fxyzu,xyzh,vxyzu,poten,dt,dv
  use eos,            only:ieos,icooling,iopacity_type,ipdv_heating,ishock_heating,correct_entropy_derivative
  use options,        only:alpha,use_dustfrac,implicit_radiation,use_porosity
  use part,           only:iboundary,igas,isink,maxphase,maxvxyzu,nptmass,xyzmh_ptmass,eos_vars, &
-                          massoftype,get_partinfo,tstop,strain_from_dvdx,ithick,iradP,sinks_have_heating,&
+                          massoftype,get_partinfo,tstop,strain_from_dvdx,ithick,iradP,iradwork,sinks_have_heating,&
                           luminosity,nucleation,idK2,idkappa,dust_temp,ndustsmall,imu,&
                           igamma,aprmassoftype
  use cooling,        only:energ_cooling,cooling_in_step
@@ -2806,7 +2807,8 @@ subroutine finish_cell_and_store_results(icall,cell,fxyzu,xyzh,vxyzu,poten,dt,dv
 #endif
  integer, intent(inout) :: ndustres
  real,    intent(inout) :: dustresfacmean,dustresfacmax
- real,    intent(in)    :: rad(:,:),radprop(:,:)
+ real,    intent(in)    :: rad(:,:)
+ real,    intent(inout) :: radprop(:,:)
  real,    intent(out)   :: drad(:,:)
  real,    intent(inout) :: dtrad
  real    :: c_code,dtradi,radlambdai,radkappai
@@ -3069,6 +3071,10 @@ subroutine finish_cell_and_store_results(icall,cell,fxyzu,xyzh,vxyzu,poten,dt,dv
     endif
 
     drhodti = fsum(idrhodti)
+    if (do_radiation) then
+       radprop(iradwork,i) = 0.
+       if (iamgasi) radprop(iradwork,i) = radprop(iradP,i)*drhodti*rho1i*rho1i
+    endif
 
     isgas: if (iamgasi) then
        divvi = -drhodti*rho1i
@@ -3324,6 +3330,12 @@ subroutine finish_cell_and_store_results(icall,cell,fxyzu,xyzh,vxyzu,poten,dt,dv
        else
           dtdrag = 0.9*ts_min
        endif
+    endif
+
+    if (do_radiation .and. iamgasi .and. implicit_radiation .and. radiation_work_from_force) then
+       ! Diffusion remains implicit. Only constrain the frozen pressure-work
+       ! source so expansion cannot remove the entire radiation reservoir.
+       if (radprop(iradwork,i)<0. .and. rad(iradxi,i)>0.) dtradi = -0.5*rad(iradxi,i)/radprop(iradwork,i)
     endif
 
     if (do_radiation .and. iamgasi .and. .not.implicit_radiation) then

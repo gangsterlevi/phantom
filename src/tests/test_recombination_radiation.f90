@@ -6,19 +6,20 @@
 !--------------------------------------------------------------------------!
 program test_recombination_radiation
 !
-! Native regression for recombination, radiation exchange and transport.
+! Native measurements of legacy exchange and tests of matched pressure work.
 !
 ! :References: None
 !
-! :Owner:
+! :Owner: Levi van den Berg
 !
-! :Usage: test_recombination_radiation [fail]
+! :Usage: test_recombination_radiation [no arguments]
 !
 ! :Dependencies: apr, boundary, dim, eos, eos_gasradrec, initial, io,
 !   memory, mpiutils, neighkdtree, part, physcon, radiation_implicit,
 !   radiation_utils, recombination_radiation_test_utils, units
 !
- use recombination_radiation_test_utils, only:gas_energy,reference_temperature,test_transport_and_work
+ use recombination_radiation_test_utils, only:gas_energy,reference_temperature,test_transport_and_work, &
+                                            test_force_work_pairing,test_work_source
  use mpiutils, only:init_mpi,finalise_mpi
  use io, only:id,nprocs,set_io_unit_numbers,iverbose
  use initial, only:initialise
@@ -32,20 +33,20 @@ program test_recombination_radiation
  use eos, only:ieos,gmw,gamma,X_in,Z_in,use_var_comp,iopacity_type,get_cv
  use eos_gasradrec, only:irecomb,init_eos_gasradrec
  use radiation_utils, only:set_defaults_radiation,cv_type,implicit_radiation,exchange_radiation_energy, &
-                           kappa_cgs,itsmax_rad,tol_rad,limit_radiation_flux
- use radiation_implicit, only:do_radiation_implicit,its_global,rad_errorE,rad_errorU,ierr_thermal_not_converged
+                           kappa_cgs,itsmax_rad,tol_rad,limit_radiation_flux,radiation_diagnostics
+ use radiation_implicit, only:do_radiation_implicit,its_global,rad_errorE,rad_errorU
  use neighkdtree, only:build_tree
  use boundary, only:set_boundary
  implicit none
  real, parameter :: densities(2) = [1.e-12,1.e-9],temperatures(3) = [3000.,10000.,30000.]
  real, parameter :: factors(2) = [0.5,2.],betas(3) = [0.1,1.,100.]
- integer :: mode,ir,it,jb,jf,ierr,iu,isub,nfailed,firstmode
+ integer :: mode,ir,it,jb,jf,ierr,iu,isub,nfailed
  character(len=16) :: argument
  real :: rhocgs,tg,tr,u0,xi0,dt,dtcode,ug,xig,temp,cv,total,error_u,error_sum,tref,t_error,Xlocal,Zlocal
  call init_mpi(id,nprocs)
  call set_io_unit_numbers
  call initialise()
- call allocate_memory(64_8)
+ call allocate_memory(4096_8)
  call init_part()
  call set_units(dist=solarr,mass=solarm,G=1.d0)
  call set_defaults_radiation()
@@ -67,6 +68,7 @@ program test_recombination_radiation
  iopacity_type = 2
  kappa_cgs = 0.4
  itsmax_rad = 250
+ radiation_diagnostics = .true.
  tol_rad = 1.e-6
  use_var_comp = .false.
  X_in = 0.74
@@ -77,13 +79,13 @@ program test_recombination_radiation
  open(newunit=iu,file='exchange_probe.csv',status='replace')
  write(iu,'(a)') 'mode,rho_cgs,Tgas0,Trad0,beta,dt_s,status,iterations,reported_E,reported_U,'// &
                  'energy_drift_relative,gas_residual_relative,Tgas_final,T_reference,T_relative_error'
- firstmode = 0
  call get_command_argument(1,argument)
- if (trim(argument)=='fail') then
-    firstmode = 1
-    itsmax_rad = 1
+ if (trim(argument)=='force') then
+    call test_force_work_pairing()
+    call finalise_mpi()
+    stop
  endif
- do mode=firstmode,3
+ do mode=0,3
     ieos = 2
     cv_type = 0
     if (mode>0) then
@@ -125,14 +127,6 @@ program test_recombination_radiation
                 rad(iradxi,1:npart) = xi0/unit_ergg
                 eos_vars(itemp,1:npart) = tg
                 call do_radiation_implicit(dtcode,dtcode,npart,rad,xyzh,vxyzu,radprop,drad,ierr)
-                if (trim(argument)=='fail') then
-                   if (ierr/=ierr_thermal_not_converged) error stop 'FAIL: unfinished EOS step not rejected'
-                   if (vxyzu(4,1)/=u0/unit_ergg) error stop 'FAIL: rejected gas energy changed'
-                   if (rad(iradxi,1)/=xi0/unit_ergg) error stop 'FAIL: rejected radiation energy changed'
-                   print '(a)', 'PASS: rejected EOS step preserves both energies'
-                   call finalise_mpi()
-                   stop
-                endif
                 ug = vxyzu(4,1)*unit_ergg
                 xig = rad(iradxi,1)*unit_ergg
                 cv = get_cv(cv_type,rho(1),vxyzu(4,1),temperature_guess=tg,X_local=Xlocal,Z_local=Zlocal)
@@ -190,5 +184,7 @@ program test_recombination_radiation
  print '(a,i0,a,es22.14,a,es22.14)', 'SUBSTEPS failures=',nfailed, &
                   ' relative_energy_change=',error_sum,' final_Tgas=',temp
  call test_transport_and_work()
+ call test_work_source()
+ call test_force_work_pairing()
  call finalise_mpi()
 end program test_recombination_radiation
